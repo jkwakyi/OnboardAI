@@ -53,6 +53,17 @@ calls the API. The design is fixed and lives in [`docs/`](docs/), where the
 Interface Contracts are the source of truth for every endpoint, field and
 error format.
 
+## Documentation
+
+| Guide | What's in it |
+| --- | --- |
+| [Installation guide](docs/INSTALL.md) | Setup step by step, settings, and troubleshooting |
+| [User manual](docs/USER-MANUAL.md) | How employees and HR administrators use each page |
+| [API reference](docs/API.md) | Every endpoint, with requests, responses and errors |
+| [Architecture](docs/ARCHITECTURE.md) | The architecture diagram explained, and where each part lives in the code |
+| [CI/CD](docs/CI-CD.md) | The GitHub Actions pipeline, coverage reports, and deployment status |
+| [Technical debt](TECHNICAL-DEBT.md) | Every shortcut taken, why, and how it gets paid back |
+
 ---
 
 # Getting it running
