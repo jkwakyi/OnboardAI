@@ -1,5 +1,7 @@
 # OnboardAI
 
+[![CI](https://github.com/jkwakyi/OnboardAI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jkwakyi/OnboardAI/actions/workflows/ci.yml)
+
 **An AI assistant that answers new employees' HR questions from your company's own documents — and admits when it doesn't know.**
 
 Starting a job means asking a hundred small questions. How much holiday do I
@@ -225,8 +227,11 @@ rather than sitting in the system answering nothing.
 To get started, upload the sample handbook from `data/handbook/pdf/` — all
 eight chapters.
 
-> The page doesn't yet list what you've already uploaded, or let you delete
-> anything. That's still being built.
+Below the upload box, **Uploaded documents** lists everything uploaded so
+far, newest first, with each file's type, size and upload time. To withdraw
+a document, press **Delete** on its row and confirm. That removes it
+completely: the stored file, its sections, and its entries in the search
+index, so the assistant stops citing it straight away.
 
 ## Asking a question — as an employee
 
@@ -375,7 +380,7 @@ docs/           architecture diagram and interface contracts
 
 **Known limitations.** [TECHNICAL-DEBT.md](TECHNICAL-DEBT.md) lists every
 shortcut taken to reach the alpha — what it is, why it was taken, what it
-costs and how it gets fixed. Thirty-seven entries.
+costs and how it gets fixed. Forty-one entries.
 
 **Contributing.** See [CONTRIBUTING.md](CONTRIBUTING.md) for branch naming,
 commit messages and pull request conventions.
