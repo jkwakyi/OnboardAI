@@ -445,3 +445,206 @@ def test_the_refusal_does_not_leak_what_went_wrong_inside(api, accounts, collect
     response = upload(api, accounts, TXT_BYTES, name="handbook.txt", kind="text/plain")
 
     assert "password" not in response.text
+
+
+# --- listing (GET /api/documents) ---------------------------------------
+
+
+def listing(api, accounts, role="hr_administrator"):
+    return api.get(DOCUMENTS, headers=headers_for(accounts, role))
+
+
+def test_the_list_is_empty_before_anything_is_uploaded(api, accounts):
+    response = listing(api, accounts)
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_the_list_shows_every_uploaded_document_newest_first(api, accounts):
+    first = upload(api, accounts, TXT_BYTES, name="first.txt", kind="text/plain").json()
+    second = upload(api, accounts, TXT_BYTES, name="second.txt", kind="text/plain").json()
+
+    body = listing(api, accounts).json()
+
+    assert [document["id"] for document in body] == [second["id"], first["id"]]
+    assert [document["filename"] for document in body] == ["second.txt", "first.txt"]
+
+
+def test_the_list_does_not_say_where_files_are_on_disk(api, accounts):
+    upload(api, accounts, PDF_BYTES)
+
+    (document,) = listing(api, accounts).json()
+
+    assert set(document) == {"id", "filename", "content_type", "size_bytes", "uploaded_at"}
+
+
+def test_an_employee_cannot_list_the_documents(api, accounts):
+    assert listing(api, accounts, role="employee").status_code == 403
+
+
+def test_listing_without_a_token_is_refused(api):
+    assert api.get(DOCUMENTS).status_code == 401
+
+
+# --- deleting (DELETE /api/documents/{id}) -------------------------------
+
+
+def delete(api, accounts, document_id, role="hr_administrator"):
+    return api.delete(f"{DOCUMENTS}/{document_id}", headers=headers_for(accounts, role))
+
+
+def test_an_hr_administrator_can_delete_a_document(api, accounts, db_session):
+    document_id = upload(api, accounts, TXT_BYTES, name="policy.txt", kind="text/plain").json()[
+        "id"
+    ]
+
+    response = delete(api, accounts, document_id)
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert db_session.get(Document, document_id) is None
+
+
+def test_a_deleted_document_takes_its_sections_with_it(api, accounts, db_session):
+    document_id = upload(api, accounts, TXT_BYTES, name="policy.txt", kind="text/plain").json()[
+        "id"
+    ]
+    assert db_session.scalars(select(Section)).all() != []
+
+    delete(api, accounts, document_id)
+
+    assert db_session.scalars(select(Section)).all() == []
+
+
+def test_a_deleted_document_can_no_longer_be_found_by_search(api, accounts, collection):
+    """The vectors are what retrieval searches. Left behind, a withdrawn
+    policy would still be found."""
+    document_id = upload(api, accounts, TXT_BYTES, name="policy.txt", kind="text/plain").json()[
+        "id"
+    ]
+    assert collection.count() > 0
+
+    delete(api, accounts, document_id)
+
+    assert collection.count() == 0
+
+
+def test_a_deleted_document_takes_its_stored_file_with_it(api, accounts, storage):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+    assert len(list(storage.glob("*"))) == 1
+
+    delete(api, accounts, document_id)
+
+    assert list(storage.glob("*")) == []
+
+
+def test_deleting_one_document_leaves_the_others_alone(api, accounts, db_session, collection):
+    keep = upload(api, accounts, TXT_BYTES, name="keep.txt", kind="text/plain").json()["id"]
+    remove = upload(api, accounts, TXT_BYTES, name="remove.txt", kind="text/plain").json()["id"]
+
+    delete(api, accounts, remove)
+
+    assert [document["id"] for document in listing(api, accounts).json()] == [keep]
+    kept_sections = db_session.scalars(select(Section)).all()
+    assert kept_sections and all(section.document_id == keep for section in kept_sections)
+    assert collection.count() == len(kept_sections)
+    assert all(
+        collection.metadata_for(identifier)["document_id"] == keep for identifier in collection.rows
+    )
+
+
+def test_a_deleted_document_is_no_longer_listed(api, accounts):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+
+    delete(api, accounts, document_id)
+
+    assert listing(api, accounts).json() == []
+
+
+def test_deleting_a_document_that_does_not_exist_is_a_404(api, accounts):
+    response = delete(api, accounts, 9999)
+
+    assert response.status_code == 404
+    assert "does not exist" in response.json()["detail"]
+
+
+def test_deleting_the_same_document_twice_is_a_404_the_second_time(api, accounts):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+
+    assert delete(api, accounts, document_id).status_code == 204
+    assert delete(api, accounts, document_id).status_code == 404
+
+
+def test_an_employee_cannot_delete_a_document(api, accounts, db_session):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+
+    response = delete(api, accounts, document_id, role="employee")
+
+    assert response.status_code == 403
+    assert db_session.get(Document, document_id) is not None
+
+
+def test_deleting_without_a_token_is_refused(api, accounts, db_session):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+
+    assert api.delete(f"{DOCUMENTS}/{document_id}").status_code == 401
+    assert db_session.get(Document, document_id) is not None
+
+
+def test_nothing_is_deleted_when_the_vector_database_is_unreachable(
+    api, accounts, db_session, storage, collection, monkeypatch
+):
+    """Vectors go first, so a failure there must leave the document whole
+    rather than half removed."""
+    document_id = upload(api, accounts, TXT_BYTES, name="policy.txt", kind="text/plain").json()[
+        "id"
+    ]
+    vectors_before = collection.count()
+
+    def unreachable(*args, **kwargs):
+        raise RuntimeError("the Vector Database is unreachable")
+
+    monkeypatch.setattr(collection, "delete", unreachable)
+
+    response = delete(api, accounts, document_id)
+
+    assert response.status_code == 503
+    assert "Nothing was deleted" in response.json()["detail"]
+    assert db_session.get(Document, document_id) is not None
+    assert db_session.scalars(select(Section)).all() != []
+    assert collection.count() == vectors_before
+    assert len(list(storage.glob("*"))) == 1
+
+
+def test_a_failed_database_delete_is_a_500_and_keeps_the_file(
+    api, accounts, db_session, storage, monkeypatch
+):
+    document_id = upload(api, accounts, PDF_BYTES).json()["id"]
+
+    def refuse():
+        raise OperationalError("DELETE", {}, Exception("the database went away"))
+
+    monkeypatch.setattr(db_session, "commit", refuse)
+
+    response = delete(api, accounts, document_id)
+
+    assert response.status_code == 500
+    assert len(list(storage.glob("*"))) == 1
+
+
+def test_a_delete_refusal_does_not_leak_what_went_wrong_inside(
+    api, accounts, collection, monkeypatch
+):
+    document_id = upload(api, accounts, TXT_BYTES, name="policy.txt", kind="text/plain").json()[
+        "id"
+    ]
+
+    def unreachable(*args, **kwargs):
+        raise RuntimeError("psycopg: FATAL password authentication failed")
+
+    monkeypatch.setattr(collection, "delete", unreachable)
+
+    response = delete(api, accounts, document_id)
+
+    assert "password" not in response.text

@@ -10,7 +10,11 @@ the text is extracted and split into sections (ON-40, U3), and the sections
 are embedded and stored in the Vector Database (ON-41, U4). All four happen
 before the response, because the contracts draw them as one flow and
 because an HR administrator who is told the upload worked should be told at
-the same moment if it did not. GET and DELETE are ON-43.
+the same moment if it did not.
+
+GET lists what has been uploaded, newest first. DELETE removes a document
+everywhere it lives: its vectors in the Vector Database, its row and
+sections in the Main Database, and its original file in File Storage.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -189,6 +194,85 @@ def upload_document(
         embedded,
     )
     return document
+
+
+@router.get(
+    "",
+    response_model=list[DocumentResponse],
+    summary="List the uploaded documents",
+)
+def list_documents(session: Annotated[Session, Depends(get_session)]) -> list[Document]:
+    """The documents an HR administrator has uploaded, newest first.
+
+    Every document here has been fully processed: an upload that fails at
+    any step is discarded (see `_discard`), so nothing half-finished is
+    ever listed.
+    """
+    newest_first = select(Document).order_by(Document.uploaded_at.desc(), Document.id.desc())
+    return list(session.scalars(newest_first))
+
+
+NOT_FOUND = "That document does not exist. It may already have been deleted."
+
+
+@router.delete(
+    "/{id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a document",
+    responses={
+        status.HTTP_404_NOT_FOUND: {"description": "No document has this id."},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": "The Vector Database could not be reached. Nothing was deleted."
+        },
+    },
+)
+def delete_document(
+    # Named `id` because Auth Check matches the route template, and its
+    # table (from the contracts) says /api/documents/{id}.
+    id: int,
+    session: Annotated[Session, Depends(get_session)],
+    claims: Annotated[TokenClaims, Depends(current_claims)],
+) -> None:
+    """Remove a document, its sections, its vectors and its stored file.
+
+    The vectors go first. They are what retrieval searches, so if they
+    stayed behind a withdrawn policy could still be found, and with no
+    section row left to read its text from, it would be cited as nothing
+    at all. Removing them first means a failure at any later step leaves a
+    document that is still listed but no longer searchable, which deleting
+    again finishes off.
+    """
+    document = session.get(Document, id)
+    if document is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND)
+
+    filename = document.filename
+    stored_path = Path(document.stored_path)
+
+    try:
+        forget_document(id)
+    except Exception:
+        logger.exception("could not remove the vectors for document %s; nothing deleted", id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The document could not be removed from search. Nothing was deleted. "
+            "Please try again.",
+        ) from None
+
+    try:
+        # The sections go with it: ON DELETE CASCADE in the schema.
+        session.delete(document)
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("could not delete the record for document %s", id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The document could not be deleted. Please try again.",
+        ) from None
+
+    delete_stored_file(stored_path)
+    logger.info("user %s deleted document %s (%s)", claims.user_id, id, filename)
 
 
 def _discard(session: Session, document: Document, path: Path) -> None:
