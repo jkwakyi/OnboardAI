@@ -186,16 +186,14 @@ def test_the_token_reader_finds_the_role():
 
 def test_the_absent_endpoints_are_the_ones_that_are_absent():
     """This list is the honest half of the report. If somebody builds
-    ON-16 and leaves it here, the run starts asserting that a working
-    endpoint is missing and fails - which is the right way round.
+    ON-19 or ON-21 and leaves it here, the run starts asserting that a
+    working endpoint is missing and fails - which is the right way round.
     """
     from app.api.router import api_router
 
     routed = {(method, route.path) for route in api_router.routes for method in route.methods}
 
     for method, path in (
-        ("GET", "/api/documents"),
-        ("DELETE", "/api/documents/{document_id}"),
         ("POST", "/api/chat/feedback"),
         ("GET", "/api/escalations"),
         ("PATCH", "/api/escalations/{escalation_id}"),
@@ -207,7 +205,13 @@ def test_the_absent_endpoints_are_the_ones_that_are_absent():
 
 @pytest.mark.parametrize(
     "path",
-    ["/api/auth/login", "/api/documents", "/api/chat/ask", "/api/escalations"],
+    [
+        "/api/auth/login",
+        "/api/documents",
+        "/api/documents/{id}",
+        "/api/chat/ask",
+        "/api/escalations",
+    ],
 )
 def test_the_endpoints_the_alpha_does_have_are_routed(path):
     from app.api.router import api_router

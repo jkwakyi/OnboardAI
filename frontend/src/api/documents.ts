@@ -13,6 +13,7 @@
  * would have had to make up.
  */
 import type { ApiClient } from './client'
+import { ApiError } from './errors'
 import type { UploadOptions } from './upload'
 
 /** An uploaded document, exactly as the backend reports it. */
@@ -54,12 +55,25 @@ export function uploadDocument(
   return client.upload<UploadedDocument>('/documents', form, options)
 }
 
-/** Every uploaded document, newest first, as the server orders them. */
-export function listDocuments(
+/** Said when the server answers the list request with something that is not a list. */
+export const UNREADABLE_LIST_MESSAGE = 'The server sent a reply that could not be read.'
+
+/**
+ * Every uploaded document, newest first, as the server orders them.
+ *
+ * Checks the reply really is a list. Anything else (a misconfigured proxy,
+ * a different endpoint answering) becomes an `ApiError` the page can show,
+ * rather than a crash when it tries to render the rows.
+ */
+export async function listDocuments(
   client: ApiClient,
   options: { signal?: AbortSignal } = {},
 ): Promise<UploadedDocument[]> {
-  return client.request<UploadedDocument[]>('/documents', { signal: options.signal })
+  const reply = await client.request<unknown>('/documents', { signal: options.signal })
+  if (!Array.isArray(reply)) {
+    throw new ApiError(200, UNREADABLE_LIST_MESSAGE)
+  }
+  return reply as UploadedDocument[]
 }
 
 /**

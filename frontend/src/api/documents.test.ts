@@ -4,7 +4,13 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createApiClient } from './client'
-import { FILE_FIELD, deleteDocument, listDocuments, uploadDocument } from './documents'
+import {
+  FILE_FIELD,
+  UNREADABLE_LIST_MESSAGE,
+  deleteDocument,
+  listDocuments,
+  uploadDocument,
+} from './documents'
 
 function clientThatRecords() {
   const upload = vi.fn().mockResolvedValue({ id: 1 })
@@ -158,6 +164,12 @@ describe('listing the documents', () => {
     const documents = await listDocuments(realClient(fetchAnswering(LISTED)))
 
     expect(documents).toEqual(LISTED)
+  })
+
+  it('refuses a reply that is not a list, rather than passing it on', async () => {
+    const fetchImpl = fetchAnswering({ token: 'not a list of documents' })
+
+    await expect(listDocuments(realClient(fetchImpl))).rejects.toThrow(UNREADABLE_LIST_MESSAGE)
   })
 })
 
