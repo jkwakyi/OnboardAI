@@ -68,6 +68,28 @@ error format.
 
 # Getting it running
 
+## The quick way: double-click to start
+
+Install the three tools listed in the next section, then download or clone
+the project and double-click:
+
+- **Windows:** `Start OnboardAI (Windows).bat`
+- **Mac:** `Start OnboardAI (Mac).command`
+
+It does every step below for you: it creates `.env` with the demo
+passwords, starts the databases, installs everything, creates the demo
+accounts, starts the backend and frontend, and opens
+<http://localhost:5173>. The first run takes a few minutes; after that it
+starts in seconds. Keep the window open while you use OnboardAI, and close
+it (or press Ctrl+C) to stop.
+
+With no Embedding API key in `.env`, it uses the free mock embeddings, so
+answers will be visibly wrong. See [About the API key](#about-the-api-key)
+for real answers. If anything goes wrong, the window says what to do, and
+the [installation guide](docs/INSTALL.md#troubleshooting) has fixes.
+
+The steps below are the same setup done by hand.
+
 ## What you need installed
 
 - **[Python 3.12 or 3.13](https://www.python.org/downloads/)** — 3.14 isn't supported by all the dependencies yet

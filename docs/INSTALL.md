@@ -8,6 +8,47 @@ actually run into.
 
 Plan on 30 to 45 minutes the first time, mostly downloads.
 
+## The quickest way: the one-click launcher
+
+Install the prerequisites in step 1, get the code (step 2's `git clone`,
+or **Code → Download ZIP** on GitHub and unzip it), then double-click
+**`Start OnboardAI (Windows).bat`** or **`Start OnboardAI (Mac).command`** in
+the project folder. You can also run it from a terminal with
+`python scripts/start.py`.
+
+The launcher ([`scripts/start.py`](../scripts/start.py)) does steps 2 to 7
+for you and skips anything already done:
+
+1. Checks that Docker is running, Node.js is 22.19 or newer, and Python
+   3.12 or 3.13 is installed (it finds 3.12 or 3.13 even if your default
+   Python is newer).
+2. Creates `.env` from `.env.example` if you don't have one, with the demo
+   passwords filled in. A new `.env` uses the free mock embeddings unless
+   an Embedding API key is already set. An existing `.env` is only changed
+   to fill in blank demo passwords.
+3. Starts the databases with `docker compose up -d`.
+4. Creates `backend/.venv` and installs the backend, and reinstalls only
+   when `backend/pyproject.toml` changes.
+5. Applies the database migrations and creates the demo accounts.
+6. Installs the frontend, and reinstalls only when `package-lock.json`
+   changes.
+7. Starts the backend and frontend, waits until both answer, and opens
+   <http://localhost:5173>.
+
+Keep the window open while you use OnboardAI. Press **Ctrl+C** or close the
+window to stop it; the databases keep running until `docker compose down`.
+
+**Mac:** the first time, macOS may refuse to open the `.command` file
+because it was downloaded. Right-click it and choose **Open**, then
+**Open** again. If it says you don't have permission, run
+`chmod +x "Start OnboardAI (Mac).command"` in the project folder once.
+
+**Windows:** if a blue "Windows protected your PC" box appears, click
+**More info**, then **Run anyway**.
+
+The rest of this guide is the same setup done by hand, which is useful if
+the launcher stops on a step and you want to see exactly what it runs.
+
 ## 1. Install the prerequisites
 
 | Tool | Version | Why |
@@ -165,6 +206,9 @@ there.
 
 ## Starting it again later
 
+Double-click the launcher again; it skips the setup it already did. Or by
+hand:
+
 ```bash
 docker compose up -d
 ```
@@ -191,6 +235,13 @@ in Docker volumes, and uploaded files in `backend/storage/documents/`.
 push and pull request.
 
 ## Troubleshooting
+
+**The launcher says "Port 8000 is already in use" (or 5173).** OnboardAI is
+probably already running in another window. Close that window first.
+
+**The launcher says Python 3.12 or 3.13 wasn't found.** Install Python 3.12
+from python.org; it can sit alongside a newer version, and the launcher
+will find it.
 
 **`requires a different Python: 3.15.x not in '<3.14,>=3.12'`** (or any
 version outside 3.12 to 3.13). Your default Python is too new. Install
