@@ -1,11 +1,9 @@
 /**
  * The Documents API, as the Admin Upload Page calls it (ON-42).
  *
- * The contracts give three endpoints to this page: `POST /api/documents`,
- * `GET /api/documents` and `DELETE /api/documents/{id}`. Only POST exists
- * on the server today — listing and deleting are ON-16 — so only POST is
- * here. A client function for an endpoint that returns 404 is worse than
- * no function: it looks callable.
+ * The contracts give three endpoints to this page, and all three are here:
+ * `POST /api/documents` to upload, `GET /api/documents` to list what has
+ * been uploaded, and `DELETE /api/documents/{id}` to remove one.
  *
  * The response shape is the backend's `DocumentResponse` and nothing more.
  * Notably it carries **no status field**, and neither do the contracts,
@@ -15,13 +13,14 @@
  * would have had to make up.
  */
 import type { ApiClient } from './client'
+import { ApiError } from './errors'
 import type { UploadOptions } from './upload'
 
 /** An uploaded document, exactly as the backend reports it. */
 export interface UploadedDocument {
   id: number
   filename: string
-  /** `application/pdf` or `text/plain`, as the server settled it. */
+  /** `pdf` or `txt`, as the server settled it from the file's own bytes. */
   content_type: string
   size_bytes: number
   /** ISO 8601, from the server's clock. */
@@ -54,4 +53,35 @@ export function uploadDocument(
   form.append(FILE_FIELD, file)
 
   return client.upload<UploadedDocument>('/documents', form, options)
+}
+
+/** Said when the server answers the list request with something that is not a list. */
+export const UNREADABLE_LIST_MESSAGE = 'The server sent a reply that could not be read.'
+
+/**
+ * Every uploaded document, newest first, as the server orders them.
+ *
+ * Checks the reply really is a list. Anything else (a misconfigured proxy,
+ * a different endpoint answering) becomes an `ApiError` the page can show,
+ * rather than a crash when it tries to render the rows.
+ */
+export async function listDocuments(
+  client: ApiClient,
+  options: { signal?: AbortSignal } = {},
+): Promise<UploadedDocument[]> {
+  const reply = await client.request<unknown>('/documents', { signal: options.signal })
+  if (!Array.isArray(reply)) {
+    throw new ApiError(200, UNREADABLE_LIST_MESSAGE)
+  }
+  return reply as UploadedDocument[]
+}
+
+/**
+ * Delete one document: its file, its sections and its search vectors.
+ *
+ * Resolves with nothing (the server answers 204). A 404 means the document
+ * was already gone, which callers can treat as done.
+ */
+export function deleteDocument(client: ApiClient, id: number): Promise<void> {
+  return client.request<void>(`/documents/${id}`, { method: 'DELETE' })
 }

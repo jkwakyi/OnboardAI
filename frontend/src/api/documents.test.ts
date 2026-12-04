@@ -4,7 +4,13 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createApiClient } from './client'
-import { FILE_FIELD, uploadDocument } from './documents'
+import {
+  FILE_FIELD,
+  UNREADABLE_LIST_MESSAGE,
+  deleteDocument,
+  listDocuments,
+  uploadDocument,
+} from './documents'
 
 function clientThatRecords() {
   const upload = vi.fn().mockResolvedValue({ id: 1 })
@@ -110,5 +116,81 @@ describe('the client’s own upload method', () => {
     expect(uploadImpl).toHaveBeenCalledWith(
       expect.objectContaining({ token: 'a-token', onUnauthorised }),
     )
+  })
+})
+
+/** A fetch that answers once, recording what it was asked. */
+function fetchAnswering(body: unknown, status = 200) {
+  return vi.fn(
+    async () =>
+      new Response(status === 204 ? null : JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+  )
+}
+
+function realClient(fetchImpl: ReturnType<typeof vi.fn>) {
+  return createApiClient({
+    token: 'a-token',
+    baseUrl: 'http://backend.test/api',
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+  })
+}
+
+describe('listing the documents', () => {
+  const LISTED = [
+    {
+      id: 2,
+      filename: 'leave.pdf',
+      content_type: 'pdf',
+      size_bytes: 10,
+      uploaded_at: '2026-12-01T00:00:00Z',
+    },
+  ]
+
+  it('gets the documents endpoint, with the token', async () => {
+    const fetchImpl = fetchAnswering(LISTED)
+
+    await listDocuments(realClient(fetchImpl))
+
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('http://backend.test/api/documents')
+    expect(init.method).toBe('GET')
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer a-token')
+  })
+
+  it('returns the documents exactly as the server listed them', async () => {
+    const documents = await listDocuments(realClient(fetchAnswering(LISTED)))
+
+    expect(documents).toEqual(LISTED)
+  })
+
+  it('refuses a reply that is not a list, rather than passing it on', async () => {
+    const fetchImpl = fetchAnswering({ token: 'not a list of documents' })
+
+    await expect(listDocuments(realClient(fetchImpl))).rejects.toThrow(UNREADABLE_LIST_MESSAGE)
+  })
+})
+
+describe('deleting a document', () => {
+  it('sends DELETE to that document’s address', async () => {
+    const fetchImpl = fetchAnswering(null, 204)
+
+    await deleteDocument(realClient(fetchImpl), 7)
+
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('http://backend.test/api/documents/7')
+    expect(init.method).toBe('DELETE')
+  })
+
+  it('resolves with nothing on 204', async () => {
+    await expect(deleteDocument(realClient(fetchAnswering(null, 204)), 7)).resolves.toBeUndefined()
+  })
+
+  it('rejects with the status when the document is gone', async () => {
+    const fetchImpl = fetchAnswering({ detail: 'That document does not exist.' }, 404)
+
+    await expect(deleteDocument(realClient(fetchImpl), 7)).rejects.toMatchObject({ status: 404 })
   })
 })

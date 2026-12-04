@@ -20,10 +20,12 @@ What it does not cover, and deliberately:
 
 * The pages. A browser walkthrough is a separate pass and a human one -
   this checks the API the pages call.
-* `GET`/`DELETE /api/documents`, `POST /api/chat/feedback`,
-  `GET`/`PATCH /api/escalations`. They do not exist yet (ON-16, ON-19,
-  ON-21), and a smoke test that skipped them silently would read as a
-  pass for a system that is five endpoints short.
+* `POST /api/chat/feedback` and `GET`/`PATCH /api/escalations`. They do
+  not exist yet (ON-19, ON-21), and a smoke test that skipped them silently
+  would read as a pass for a system that is three endpoints short.
+* Deleting a document. `GET /api/documents` is checked after the uploads,
+  but deleting one would take part of the knowledge base away from the
+  questions that follow; the endpoint tests cover delete instead.
 """
 
 from __future__ import annotations
@@ -367,6 +369,13 @@ def upload(hr_token: str) -> None:
 
     _knowledge_base_landed(len(pdfs))
 
+    status, listed, _ = call("GET", "/documents", token=hr_token)
+    report.check(
+        "GET /api/documents lists every uploaded document",
+        status == 200 and isinstance(listed, list) and len(listed) == len(pdfs),
+        f"got {status}, {len(listed) if isinstance(listed, list) else 'no list'}",
+    )
+
 
 def _knowledge_base_landed(expected_documents: int) -> None:
     """Both databases agree, which is the thing U4 can get wrong."""
@@ -675,8 +684,6 @@ def not_built_yet(hr_token: str, employee_token: str) -> None:
     section("8. The endpoints the alpha does not have")
 
     for method, path, token, ticket in (
-        ("GET", "/documents", hr_token, "ON-16"),
-        ("DELETE", "/documents/1", hr_token, "ON-16"),
         ("POST", "/chat/feedback", employee_token, "ON-19"),
         ("GET", "/escalations", hr_token, "ON-21"),
         ("PATCH", "/escalations/1", hr_token, "ON-21"),

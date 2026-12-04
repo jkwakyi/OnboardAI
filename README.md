@@ -227,8 +227,11 @@ rather than sitting in the system answering nothing.
 To get started, upload the sample handbook from `data/handbook/pdf/` — all
 eight chapters.
 
-> The page doesn't yet list what you've already uploaded, or let you delete
-> anything. That's still being built.
+Below the upload box, **Uploaded documents** lists everything uploaded so
+far, newest first, with each file's type, size and upload time. To withdraw
+a document, press **Delete** on its row and confirm. That removes it
+completely: the stored file, its sections, and its entries in the search
+index, so the assistant stops citing it straight away.
 
 ## Asking a question — as an employee
 
