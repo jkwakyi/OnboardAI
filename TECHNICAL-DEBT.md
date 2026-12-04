@@ -25,10 +25,10 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-06](#td-06--the-chroma-client-and-server-versions-are-coupled-by-hand) | The Chroma client and server versions are coupled by hand | Storage | Open |
 | [TD-07](#td-07--python-314-is-not-supported) | Python 3.14 is not supported | Build | Open |
 | [TD-08](#td-08--lint-configuration-sits-under-backend-but-covers-the-repository) | Lint configuration sits under `backend/` but covers the repository | Build | Open |
-| [TD-09](#td-09--the-frontend-is-a-placeholder) | The frontend is a placeholder | Frontend | Open |
+| [TD-09](#td-09--the-frontend-is-a-placeholder) | The frontend is a placeholder | Frontend | Mitigated |
 | [TD-10](#td-10--no-migration-tooling-for-the-main-database) | No migration tooling for the Main Database | Storage | Mitigated |
-| [TD-11](#td-11--the-watcher-parses-test-output-with-regular-expressions) | The watcher parses test output with regular expressions | Tooling | Accepted |
-| [TD-12](#td-12--the-jira-board-snapshot-is-only-as-fresh-as-the-last-sync) | The Jira board snapshot is only as fresh as the last sync | Tooling | Accepted |
+| [TD-11](#td-11--the-watcher-parses-test-output-with-regular-expressions) | The watcher parses test output with regular expressions | Tooling | Mitigated |
+| [TD-12](#td-12--the-jira-board-snapshot-is-only-as-fresh-as-the-last-sync) | The Jira board snapshot is only as fresh as the last sync | Tooling | Mitigated |
 | [TD-13](#td-13--nothing-automated-proves-the-embedding-api-still-answers) | Nothing automated proves the Embedding API still answers | AI Chatbot Module | Open |
 | [TD-14](#td-14--the-token-gallery-is-kept-out-of-the-build-by-convention) | The token gallery is kept out of the build by convention | Frontend | Mitigated |
 | [TD-15](#td-15--the-pipeline-has-no-deployment-stage) | The pipeline has no deployment stage | Build | Accepted |
@@ -41,7 +41,7 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-22](#td-22--nothing-inspects-what-is-inside-an-uploaded-document) | Nothing inspects what is inside an uploaded document | Backend API | Mitigated |
 | [TD-23](#td-23--the-20-second-timeout-stops-the-wait-not-the-call) | The 20-second timeout stops the wait, not the call | AI Chatbot Module | Accepted |
 | [TD-24](#td-24--the-login-token-is-readable-by-script-on-the-page) | The login token is readable by script on the page | Frontend | Accepted |
-| [TD-25](#td-25--the-admin-upload-page-uses-one-of-its-three-endpoints) | The Admin Upload Page uses one of its three endpoints | Frontend | Open |
+| [TD-25](#td-25--the-admin-upload-page-uses-one-of-its-three-endpoints) | The Admin Upload Page uses one of its three endpoints | Frontend | Mitigated |
 | [TD-26](#td-26--an-upload-cannot-be-cancelled) | An upload cannot be cancelled | Frontend | Open |
 | [TD-27](#td-27--the-mock-embedder-is-lexical-not-semantic) | The Mock Embedder is lexical, not semantic | Backend | Open |
 | [TD-28](#td-28--vectors-are-written-outside-the-sql-transaction) | Vectors are written outside the SQL transaction | Backend | Open |
@@ -54,6 +54,10 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-35](#td-35--one-escalation-per-question-is-a-convention-not-a-constraint) | One escalation per question is a convention, not a constraint | Storage | Open |
 | [TD-36](#td-36--a-cold-model-load-outlasts-the-gateways-timeout) | A cold model load outlasts the Gateway's timeout | AI Chatbot Module | Open |
 | [TD-37](#td-37--the-alpha-smoke-test-is-not-run-by-ci) | The alpha smoke test is not run by CI | Testing | Open |
+| [TD-38](#td-38--the-coverage-provider-is-installed-by-ci-not-pinned) | The coverage provider is installed by CI, not pinned | Build | Open |
+| [TD-39](#td-39--the-document-list-is-not-paginated) | The document list is not paginated | Backend API | Open |
+| [TD-40](#td-40--deleting-a-document-spans-two-databases-without-a-transaction) | Deleting a document spans two databases without a transaction | Storage | Open |
+| [TD-41](#td-41--test-coverage-is-reported-not-enforced) | Test coverage is reported, not enforced | Testing | Open |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -259,7 +263,15 @@ unpleasant thing to discover while writing a CI job.
 
 ### TD-09 — The frontend is a placeholder
 
-**Taken:** 11 November 2026, in ON-9 · **Status:** Open · **Ticket:** ON-62
+**Taken:** 11 November 2026, in ON-9 · **Status:** Mitigated · **Ticket:** ON-62
+
+**Closed 5 December 2026 (recorded in a follow-up pull request).** Every page the
+alpha needs now exists and talks to the backend through the API client:
+the Login Page (ON-38), the Chat Page with Send to HR (ON-48, ON-20) and
+the Admin Upload Page (ON-42), which also lists and deletes documents
+since pull request #35. The HR Inbox is the one route still rendering a
+placeholder, and that is a missing feature (ON-21) rather than this
+entry's scaffolding gap. The original entry is kept below.
 
 **What.** Every page is a placeholder. As of ON-65 the frontend has design
 tokens, a component library, an application shell, routing and role guards —
@@ -322,7 +334,12 @@ and fails. That is a review question until there is data worth protecting.
 
 ### TD-11 — The watcher parses test output with regular expressions
 
-**Taken:** 11 November 2026, in the development watcher · **Status:** Accepted
+**Taken:** 11 November 2026, in the development watcher · **Status:** Mitigated
+
+**Closed 17 November 2026, recorded 5 December 2026.** The development
+watcher (`tools/watch/`) was removed from the repository in commit
+`bbb9b2a`. There is no longer anything parsing test output, so this costs
+nothing. The original entry is kept for the record.
 
 **What.** `tools/watch/run.py` extracts progress and pass/fail counts by
 matching patterns against pytest and vitest console output.
@@ -344,7 +361,11 @@ becomes a nuisance.
 
 ### TD-12 — The Jira board snapshot is only as fresh as the last sync
 
-**Taken:** 11 November 2026, in the development watcher · **Status:** Accepted
+**Taken:** 11 November 2026, in the development watcher · **Status:** Mitigated
+
+**Closed 17 November 2026, recorded 5 December 2026.** The board panel went
+with the development watcher, removed in commit `bbb9b2a`. There is no
+snapshot left to go stale. The original entry is kept for the record.
 
 **What.** The watcher's board panel reads `.watch/board.json`, which the
 assistant writes as it reads Jira. With no credentials configured, nothing
@@ -842,7 +863,15 @@ the same conversation about what a session is.
 
 ### TD-25 — The Admin Upload Page uses one of its three endpoints
 
-**Taken:** 14 November 2026, in ON-42 · **Status:** Open · **Ticket:** ON-16
+**Taken:** 14 November 2026, in ON-42 · **Status:** Mitigated · **Ticket:** ON-16
+
+**Closed 5 December 2026, in pull request #35.** The server now has
+`GET /api/documents` and `DELETE /api/documents/{id}`, and the Admin
+Upload Page lists every uploaded document with a Delete button on each
+row. The list comes from the server, as the mitigation below insisted,
+so it survives a refresh and agrees with the database. Deleting removes
+the vectors first, then the row and sections, then the stored file (see
+TD-40 for what that ordering leaves). The original entry is kept below.
 
 **What.** The Interface Contracts give the Admin Upload Page three
 endpoints: `POST /api/documents`, `GET /api/documents` and
@@ -1328,3 +1357,100 @@ for the code freeze — and its output is committed under `docs/alpha/`
 so the run that was actually made is on the record rather than
 remembered. A cheaper half-step would be a nightly job on Jared's
 machine; that is a scheduling problem, not a code one.
+
+---
+
+### TD-38 — The coverage provider is installed by CI, not pinned
+
+**Taken:** 5 December 2026, in pull request #34 · **Status:** Open · **Ticket:** none
+
+**What.** Vitest's coverage provider, `@vitest/coverage-v8`, is not in
+`frontend/package.json` or `package-lock.json`. The Frontend job installs it
+on every run with `npm install --no-save`, at whatever version of `vitest`
+is installed, and `vite.config.ts` configures it.
+
+**Why.** The provider must match the installed Vitest exactly, and the
+change was made without a machine that could regenerate the lockfile.
+Installing it in CI at the matching version measured coverage straight
+away without risking a hand-edited lockfile that `npm ci` would reject.
+
+**Impact.** Small but real. Coverage on a developer's machine needs a manual
+install first (the command is in `docs/CI-CD.md`). Every CI run downloads
+the package again instead of using the npm cache, and depends on the
+registry having that exact version.
+
+**Mitigation.** Add `@vitest/coverage-v8` to `devDependencies` at the same
+version as `vitest`, regenerate the lockfile with `npm install`, and replace
+the install step with plain `npm test -- --coverage`. A `test:coverage`
+script would then make it one command locally too.
+
+---
+
+### TD-39 — The document list is not paginated
+
+**Taken:** 5 December 2026, in pull request #35 · **Status:** Open · **Ticket:** none
+
+**What.** `GET /api/documents` returns every document in one response, and
+the Admin Upload Page renders them all in one table.
+
+**Why.** The Interface Contracts describe the endpoint only as "The uploaded
+documents", with no paging parameters, and the sample handbook is eight
+files. Inventing `limit` and `offset` fields would have meant adding to a
+contract the team agreed was fixed.
+
+**Impact.** None at the size the project runs at. A company with hundreds of
+policy files would get one large response and a long table with no search.
+
+**Mitigation.** Agree paging parameters in the contracts, then add `limit`
+and `offset` to the endpoint and paging to the table. The rows are already
+ordered newest first by upload time and id, which is the stable order
+paging needs.
+
+---
+
+### TD-40 — Deleting a document spans two databases without a transaction
+
+**Taken:** 5 December 2026, in pull request #35 · **Status:** Open · **Ticket:** none
+
+**What.** `DELETE /api/documents/{id}` removes the document's vectors from
+ChromaDB, then its row and sections from PostgreSQL, then its file from
+File Storage. No transaction covers all three, because ChromaDB has none.
+
+**Why.** The order is chosen so the worst partial failure is harmless.
+Vectors go first because they are what retrieval searches: if they failed
+to delete and the row went anyway, a withdrawn policy would still be found
+and cited as nothing (the same problem as TD-28). A failure removing the
+vectors deletes nothing and returns 503.
+
+**Impact.** If PostgreSQL fails after the vectors are gone, the document
+stays listed but can no longer be found by questions, until the HR
+administrator deletes it again, which finishes the job. If removing the
+stored file fails, an orphaned file stays in File Storage (logged as a
+warning).
+
+**Mitigation.** Accepted as the safe order for now. A periodic check that
+compares the three stores would find and clean up leftovers, and would
+cover TD-28's upload-side gap at the same time.
+
+---
+
+### TD-41 — Test coverage is reported, not enforced
+
+**Taken:** 5 December 2026, in pull request #34 · **Status:** Open · **Ticket:** none
+
+**What.** CI measures backend and frontend coverage and publishes the
+reports, but no threshold fails the build. Coverage could fall without any
+check turning red.
+
+**Why.** The first goal was evidence: a coverage number for every commit.
+Choosing a threshold before seeing a few runs' numbers risked either a
+meaningless bar or one that fails on unrelated changes.
+
+**Impact.** A pull request that adds untested code passes CI as long as
+the existing tests pass. The drop is visible on the run's summary page,
+but only to someone who looks.
+
+**Mitigation.** Set `fail_under` in `[tool.coverage.report]` and
+`coverage.thresholds` in `vite.config.ts` a few points below the current
+numbers (98.5% backend and 96.1% frontend lines on 5 December 2026), so
+coverage can only go down by a deliberate decision.

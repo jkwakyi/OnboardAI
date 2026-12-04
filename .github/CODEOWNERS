@@ -1,0 +1,5 @@
+# Code owners are asked to review pull requests that touch their files.
+# Owners must have write access to the repository. Add a teammate by
+# GitHub username once they have it.
+
+*                 @jkwakyi @bcampos08
