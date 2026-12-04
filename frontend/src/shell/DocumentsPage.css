@@ -78,3 +78,74 @@
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
+
+/* --- the list of uploaded documents --------------------------------- */
+
+/* Polite announcements of a finished delete. Empty most of the time, so
+   it takes no room until it has something to say. */
+.documents__notice:empty {
+  display: none;
+}
+
+.documents__notice {
+  margin-bottom: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+/* Scrolls sideways on a narrow screen instead of squeezing the columns. */
+.documents__table-wrap {
+  overflow-x: auto;
+}
+
+.documents__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+/* Column headings share the card label's treatment, as the facts do. */
+.documents__table thead th {
+  padding: var(--space-2) var(--space-3);
+  color: var(--label-color);
+  font-size: var(--label-size);
+  font-weight: var(--label-weight);
+  letter-spacing: var(--label-tracking);
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.documents__table tbody th,
+.documents__table td {
+  padding: var(--space-3);
+  border-top: var(--border-width) solid var(--border);
+  color: var(--text);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.documents__filename {
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.documents__table td {
+  white-space: nowrap;
+}
+
+.documents__actions {
+  text-align: right;
+}
+
+.documents__confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.documents__question {
+  color: var(--text-muted);
+  white-space: normal;
+}

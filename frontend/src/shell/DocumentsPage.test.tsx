@@ -14,14 +14,22 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { act, screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 import { EMPTY_FILE_MESSAGE, WRONG_TYPE_MESSAGE } from '../components'
 import { stubXhr, type FakeXhr } from '../test/fakeXhr'
 import { HR_TOKEN, renderApp } from '../test/renderApp'
-import { SUCCESS_DETAIL, SUCCESS_TITLE, canRetry } from './DocumentsPage'
-import { ApiError, NetworkError } from '../api'
+import {
+  EMPTY_LIST_TITLE,
+  LIST_FAILED_TITLE,
+  LIST_TITLE,
+  SUCCESS_DETAIL,
+  SUCCESS_TITLE,
+  canRetry,
+  formatUploadedAt,
+} from './DocumentsPage'
+import { ApiError, NetworkError, type UploadedDocument } from '../api'
 
 /**
  * What the server actually answers 201 with.
@@ -42,6 +50,41 @@ const SAVED = {
 
 let requests: FakeXhr[]
 const realXhr = globalThis.XMLHttpRequest
+
+/**
+ * The list and delete requests go through `fetch` (uploads go through the
+ * fake XHR above). `listed` is what GET /api/documents answers, and
+ * `deleteReply` decides what each DELETE answers; both are reset for every
+ * test, so a test only sets what it is about.
+ */
+let listed: UploadedDocument[] | { status: number; detail: string }
+let deleteReply: () => Response | Promise<Response>
+let fetchCalls: { url: string; method: string }[]
+
+function json(body: unknown, status = 200): Response {
+  return new Response(status === 204 ? null : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function stubFetch() {
+  fetchCalls = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET'
+      fetchCalls.push({ url, method })
+      if (method === 'DELETE') return deleteReply()
+      if (Array.isArray(listed)) return json(listed)
+      return json({ detail: listed.detail }, listed.status)
+    }),
+  )
+}
+
+function stored(id: number, filename: string, uploadedAt = '2026-12-01T09:00:00Z') {
+  return { id, filename, content_type: 'pdf', size_bytes: 4096, uploaded_at: uploadedAt }
+}
 
 function pdf(name = 'handbook.pdf'): File {
   return new File(['%PDF-1.4 some policy text'], name, { type: 'application/pdf' })
@@ -80,10 +123,14 @@ async function startUpload(file = pdf()): Promise<FakeXhr> {
 
 beforeEach(() => {
   requests = stubXhr()
+  listed = []
+  deleteReply = () => json(null, 204)
+  stubFetch()
 })
 
 afterEach(() => {
   globalThis.XMLHttpRequest = realXhr
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -296,9 +343,12 @@ describe('when the upload succeeds', () => {
       xhr.respond(201, { ...SAVED, filename: 'handbook.pdf' })
     })
 
-    expect(await screen.findByText('handbook.pdf')).toBeInTheDocument()
-    expect(screen.getByText('pdf')).toBeInTheDocument()
-    expect(screen.getByText('2.0 KB')).toBeInTheDocument()
+    // Within the result card: the new document also appears in the list
+    // below it, which is a separate thing with its own tests.
+    const result = await screen.findByRole('region', { name: 'Result' })
+    expect(within(result).getByText('handbook.pdf')).toBeInTheDocument()
+    expect(within(result).getByText('pdf')).toBeInTheDocument()
+    expect(within(result).getByText('2.0 KB')).toBeInTheDocument()
   })
 
   it('stops showing progress', async () => {
@@ -486,5 +536,210 @@ describe('who may open it', () => {
     renderApp({ path: '/documents', token: EMPLOYEE_TOKEN })
 
     expect(screen.queryByText(/drop a document here/i)).not.toBeInTheDocument()
+  })
+})
+
+// --- the list of uploaded documents --------------------------------------
+
+function listCard() {
+  return screen.getByRole('region', { name: LIST_TITLE })
+}
+
+async function openWithDocuments(documents: UploadedDocument[]) {
+  listed = documents
+  open()
+  if (documents.length > 0) {
+    await screen.findByRole('rowheader', { name: documents[0].filename })
+  } else {
+    await screen.findByText(EMPTY_LIST_TITLE)
+  }
+}
+
+describe('the list of uploaded documents', () => {
+  it('asks the server for the list when the page opens', async () => {
+    await openWithDocuments([])
+
+    expect(fetchCalls).toContainEqual({
+      url: expect.stringMatching(/\/documents$/) as unknown as string,
+      method: 'GET',
+    })
+  })
+
+  it('shows every document the server listed, in the server’s order', async () => {
+    await openWithDocuments([stored(2, 'newer.pdf'), stored(1, 'older.pdf')])
+
+    const rows = within(listCard()).getAllByRole('rowheader')
+    expect(rows.map((row) => row.textContent)).toEqual(['newer.pdf', 'older.pdf'])
+  })
+
+  it('shows each document’s type, size and upload time', async () => {
+    await openWithDocuments([stored(1, 'leave.pdf', '2026-12-01T09:00:00Z')])
+
+    const row = within(listCard()).getByRole('row', { name: /leave\.pdf/ })
+    expect(within(row).getByText('PDF')).toBeInTheDocument()
+    expect(within(row).getByText('4.0 KB')).toBeInTheDocument()
+    expect(within(row).getByText(formatUploadedAt('2026-12-01T09:00:00Z'))).toBeInTheDocument()
+  })
+
+  it('says so when nothing has been uploaded yet', async () => {
+    await openWithDocuments([])
+
+    expect(within(listCard()).getByText(EMPTY_LIST_TITLE)).toBeInTheDocument()
+    expect(within(listCard()).queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('adds a newly uploaded document to the top without asking again', async () => {
+    await openWithDocuments([stored(1, 'older.pdf')])
+    const xhr = await startUpload(pdf('newest.pdf'))
+
+    act(() => {
+      xhr.respond(201, { ...SAVED, id: 99, filename: 'newest.pdf' })
+    })
+
+    await within(listCard()).findByRole('rowheader', { name: 'newest.pdf' })
+    const rows = within(listCard()).getAllByRole('rowheader')
+    expect(rows.map((row) => row.textContent)).toEqual(['newest.pdf', 'older.pdf'])
+    expect(fetchCalls.filter((call) => call.method === 'GET')).toHaveLength(1)
+  })
+
+  it('says when the list could not be loaded, and can try again', async () => {
+    const user = userEvent.setup()
+    listed = { status: 500, detail: 'The server broke.' }
+    open()
+
+    expect(await screen.findByText(LIST_FAILED_TITLE)).toBeInTheDocument()
+
+    listed = [stored(1, 'leave.pdf')]
+    await user.click(within(listCard()).getByRole('button', { name: 'Try again' }))
+
+    expect(await within(listCard()).findByRole('rowheader', { name: 'leave.pdf' })).toBeVisible()
+  })
+})
+
+describe('deleting a document', () => {
+  it('asks for confirmation before deleting anything', async () => {
+    const user = userEvent.setup()
+    await openWithDocuments([stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+
+    expect(screen.getByText('Delete permanently?')).toBeInTheDocument()
+    expect(fetchCalls.some((call) => call.method === 'DELETE')).toBe(false)
+  })
+
+  it('does nothing when the confirmation is cancelled', async () => {
+    const user = userEvent.setup()
+    await openWithDocuments([stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    expect(screen.queryByText('Delete permanently?')).not.toBeInTheDocument()
+    expect(screen.getByRole('rowheader', { name: 'leave.pdf' })).toBeInTheDocument()
+    expect(fetchCalls.some((call) => call.method === 'DELETE')).toBe(false)
+  })
+
+  it('sends DELETE for that document once confirmed', async () => {
+    const user = userEvent.setup()
+    await openWithDocuments([stored(7, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    await waitFor(() => {
+      expect(fetchCalls).toContainEqual({
+        url: expect.stringMatching(/\/documents\/7$/) as unknown as string,
+        method: 'DELETE',
+      })
+    })
+  })
+
+  it('removes the row and announces it once the server confirms', async () => {
+    const user = userEvent.setup()
+    await openWithDocuments([stored(2, 'keep.pdf'), stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    expect(await screen.findByText('Deleted leave.pdf.')).toBeInTheDocument()
+    expect(screen.queryByRole('rowheader', { name: 'leave.pdf' })).not.toBeInTheDocument()
+    expect(screen.getByRole('rowheader', { name: 'keep.pdf' })).toBeInTheDocument()
+  })
+
+  it('shows the empty state when the last document is deleted', async () => {
+    const user = userEvent.setup()
+    await openWithDocuments([stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    expect(await screen.findByText(EMPTY_LIST_TITLE)).toBeInTheDocument()
+    expect(screen.getByText('Deleted leave.pdf.')).toBeInTheDocument()
+  })
+
+  it('keeps the row and shows why when the server refuses', async () => {
+    const user = userEvent.setup()
+    deleteReply = () => json({ detail: 'The document could not be removed from search.' }, 503)
+    await openWithDocuments([stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The document could not be removed from search.',
+    )
+    expect(screen.getByRole('rowheader', { name: 'leave.pdf' })).toBeInTheDocument()
+  })
+
+  it('can try a refused delete again', async () => {
+    const user = userEvent.setup()
+    deleteReply = () => json({ detail: 'Busy.' }, 503)
+    await openWithDocuments([stored(1, 'leave.pdf')])
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+    await screen.findByRole('alert')
+
+    deleteReply = () => json(null, 204)
+    await user.click(screen.getByRole('button', { name: 'Try deleting leave.pdf' }))
+
+    expect(await screen.findByText('Deleted leave.pdf.')).toBeInTheDocument()
+  })
+
+  it('treats a document that was already gone as deleted', async () => {
+    const user = userEvent.setup()
+    deleteReply = () => json({ detail: 'That document does not exist.' }, 404)
+    await openWithDocuments([stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    expect(await screen.findByText('Deleted leave.pdf.')).toBeInTheDocument()
+    expect(screen.queryByRole('rowheader', { name: 'leave.pdf' })).not.toBeInTheDocument()
+  })
+
+  it('will not start a second delete while one is in flight', async () => {
+    const user = userEvent.setup()
+    let finish: (response: Response) => void = () => {}
+    deleteReply = () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve
+      })
+    await openWithDocuments([stored(2, 'other.pdf'), stored(1, 'leave.pdf')])
+
+    await user.click(screen.getByRole('button', { name: 'Delete leave.pdf' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm deleting leave.pdf' }))
+
+    expect(screen.getByRole('button', { name: 'Delete other.pdf' })).toBeDisabled()
+
+    act(() => {
+      finish(json(null, 204))
+    })
+    await screen.findByText('Deleted leave.pdf.')
+  })
+})
+
+describe('showing when a document was uploaded', () => {
+  it('falls back to the raw value when it is not a date', () => {
+    expect(formatUploadedAt('not a date')).toBe('not a date')
   })
 })

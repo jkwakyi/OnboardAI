@@ -17,7 +17,13 @@ export {
 } from './chat'
 export { API_BASE_URL, createApiClient, type ApiClient, type RequestOptions } from './client'
 export { sendToHr, type Escalation } from './escalations'
-export { FILE_FIELD, uploadDocument, type UploadedDocument } from './documents'
+export {
+  FILE_FIELD,
+  deleteDocument,
+  listDocuments,
+  uploadDocument,
+  type UploadedDocument,
+} from './documents'
 export { uploadWithProgress, type UploadOptions } from './upload'
 export {
   ApiError,

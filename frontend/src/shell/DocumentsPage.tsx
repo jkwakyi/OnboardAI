@@ -24,13 +24,27 @@
  * carries id, filename, content type, size and uploaded-at, nothing more.
  * So rather than invent a status vocabulary, the pill reports what this
  * page actually witnessed happening.
+ *
+ * Below the upload card, the page lists every uploaded document (newest
+ * first) with a Delete button on each. Deleting asks for confirmation in
+ * the row itself rather than in a browser dialog, and removes the document
+ * from search as well as from the list.
  */
-import { useCallback, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 
-import { ApiError, NetworkError, uploadDocument, type UploadedDocument } from '../api'
+import {
+  ApiError,
+  NetworkError,
+  deleteDocument,
+  listDocuments,
+  uploadDocument,
+  type UploadedDocument,
+} from '../api'
 import {
   Button,
   Card,
+  EmptyState,
+  ErrorState,
   FileDropzone,
   ProgressRing,
   StatusPill,
@@ -81,11 +95,9 @@ export const SUCCESS_TITLE = 'Document saved'
 /**
  * What a successful upload actually achieved, said plainly.
  *
- * It does *not* say the document is searchable, because it is not yet:
- * turning its sections into vectors is U4, which is ON-41, which is
- * waiting on the Embedding API key (ON-10). Telling an HR administrator
- * their policy is now answerable when no question can reach it would be
- * the most useful-sounding lie this page could tell.
+ * It can say the document is searchable because the server only answers
+ * once U4 has turned every section into a vector, and discards the whole
+ * upload if that fails. A document that reaches this message can be found.
  */
 export const SUCCESS_DETAIL =
   'The file is stored, its text has been read and split into sections, and those sections can now be found when an employee asks a question.'
@@ -95,9 +107,84 @@ function fileOf(upload: Upload): File | null {
   return upload.phase === 'idle' || upload.phase === 'done' ? null : upload.file
 }
 
+/** The list of uploaded documents, as one value for the same reason as `Upload`. */
+type Library =
+  | { phase: 'loading' }
+  | { phase: 'loaded'; documents: UploadedDocument[] }
+  | { phase: 'failed'; message: string }
+
+export const LIST_TITLE = 'Uploaded documents'
+export const EMPTY_LIST_TITLE = 'No documents yet'
+export const EMPTY_LIST_DESCRIPTION =
+  'Documents you upload appear here. Employees’ questions are answered only from these.'
+export const LIST_FAILED_TITLE = 'The documents could not be loaded'
+
+const UPLOADED_AT = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' })
+
+/** When a document was uploaded, in the reader's own time zone. */
+export function formatUploadedAt(iso: string): string {
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? iso : UPLOADED_AT.format(date)
+}
+
+function isAbort(failure: unknown): boolean {
+  return failure instanceof DOMException && failure.name === 'AbortError'
+}
+
 export default function DocumentsPage() {
   const { api } = useSession()
   const [upload, setUpload] = useState<Upload>({ phase: 'idle' })
+  const [library, setLibrary] = useState<Library>({ phase: 'loading' })
+
+  const load = useCallback(
+    async (signal?: AbortSignal): Promise<void> => {
+      setLibrary({ phase: 'loading' })
+      try {
+        const documents = await listDocuments(api, { signal })
+        setLibrary({ phase: 'loaded', documents })
+      } catch (failure) {
+        if (isAbort(failure)) return
+        if (failure instanceof ApiError || failure instanceof NetworkError) {
+          setLibrary({ phase: 'failed', message: failure.message })
+          return
+        }
+        throw failure
+      }
+    },
+    [api],
+  )
+
+  useEffect(() => {
+    // Aborted on unmount, so a slow list cannot land on a page that has
+    // already gone (or, in development, on the first of StrictMode's two
+    // mounts).
+    const controller = new AbortController()
+    void load(controller.signal)
+    return () => controller.abort()
+  }, [load])
+
+  /** A finished upload joins the top of the list without another request. */
+  const added = useCallback(
+    (document: UploadedDocument): void => {
+      setLibrary((current) =>
+        current.phase === 'loaded'
+          ? {
+              phase: 'loaded',
+              documents: [document, ...current.documents.filter((d) => d.id !== document.id)],
+            }
+          : current,
+      )
+    },
+    [],
+  )
+
+  const removed = useCallback((id: number): void => {
+    setLibrary((current) =>
+      current.phase === 'loaded'
+        ? { phase: 'loaded', documents: current.documents.filter((d) => d.id !== id) }
+        : current,
+    )
+  }, [])
 
   const send = useCallback(
     async (file: File): Promise<void> => {
@@ -123,6 +210,7 @@ export default function DocumentsPage() {
           },
         })
         setUpload({ phase: 'done', document })
+        added(document)
       } catch (failure) {
         if (failure instanceof ApiError || failure instanceof NetworkError) {
           setUpload({ phase: 'failed', file, message: failure.message, canRetry: canRetry(failure) })
@@ -131,7 +219,7 @@ export default function DocumentsPage() {
         throw failure
       }
     },
-    [api],
+    [api, added],
   )
 
   const choose = useCallback((file: File): void => {
@@ -183,6 +271,188 @@ export default function DocumentsPage() {
           onRetry={upload.canRetry ? () => void send(upload.file) : undefined}
         />
       )}
+
+      <Card label={LIST_TITLE}>
+        {library.phase === 'loading' && (
+          <p aria-live="polite" className="documents__detail">
+            Loading the documents…
+          </p>
+        )}
+        {library.phase === 'failed' && (
+          <ErrorState
+            title={LIST_FAILED_TITLE}
+            description={library.message}
+            onRetry={() => void load()}
+          />
+        )}
+        {library.phase === 'loaded' && (
+          <DocumentList documents={library.documents} onDeleted={removed} />
+        )}
+      </Card>
+    </div>
+  )
+}
+
+/** What the person is doing to one row, if anything. One row at a time. */
+type RowAction =
+  | { kind: 'confirming'; id: number }
+  | { kind: 'deleting'; id: number }
+  | { kind: 'failed'; id: number; message: string }
+  | null
+
+function DocumentList({
+  documents,
+  onDeleted,
+}: {
+  documents: UploadedDocument[]
+  onDeleted: (id: number) => void
+}) {
+  const { api } = useSession()
+  const [action, setAction] = useState<RowAction>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  async function remove(document: UploadedDocument): Promise<void> {
+    setAction({ kind: 'deleting', id: document.id })
+    setNotice(null)
+    try {
+      await deleteDocument(api, document.id)
+    } catch (failure) {
+      // 404: somebody else deleted it first. The outcome the person asked
+      // for has happened, so the row goes either way.
+      const alreadyGone = failure instanceof ApiError && failure.status === 404
+      if (!alreadyGone) {
+        if (failure instanceof ApiError || failure instanceof NetworkError) {
+          setAction({ kind: 'failed', id: document.id, message: failure.message })
+          return
+        }
+        throw failure
+      }
+    }
+    setAction(null)
+    setNotice(`Deleted ${document.filename}.`)
+    onDeleted(document.id)
+  }
+
+  const deleting = action?.kind === 'deleting'
+
+  return (
+    <>
+      {/* Always rendered, so the announcement is heard even when the last
+          row goes and the table is replaced by the empty state. */}
+      <p aria-live="polite" className="documents__notice">
+        {notice}
+      </p>
+
+      {documents.length === 0 ? (
+        <EmptyState title={EMPTY_LIST_TITLE} description={EMPTY_LIST_DESCRIPTION} />
+      ) : (
+        <div className="documents__table-wrap">
+          <table className="documents__table">
+            <caption className="visually-hidden">Uploaded documents, newest first</caption>
+            <thead>
+              <tr>
+                <th scope="col">File</th>
+                <th scope="col">Type</th>
+                <th scope="col">Size</th>
+                <th scope="col">Uploaded</th>
+                <th scope="col">
+                  <span className="visually-hidden">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {documents.map((document) => {
+                const mine = action !== null && action.id === document.id ? action : null
+                return (
+                  <tr key={document.id}>
+                    <th scope="row" className="documents__filename">
+                      {document.filename}
+                    </th>
+                    <td>{document.content_type.toUpperCase()}</td>
+                    <td>{formatFileSize(document.size_bytes)}</td>
+                    <td>
+                      <time dateTime={document.uploaded_at}>
+                        {formatUploadedAt(document.uploaded_at)}
+                      </time>
+                    </td>
+                    <td className="documents__actions">
+                      <RowActions
+                        action={mine}
+                        busyElsewhere={deleting && mine === null}
+                        document={document}
+                        onAsk={() => setAction({ kind: 'confirming', id: document.id })}
+                        onCancel={() => setAction(null)}
+                        onConfirm={() => void remove(document)}
+                      />
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  )
+}
+
+function RowActions({
+  action,
+  busyElsewhere,
+  document,
+  onAsk,
+  onCancel,
+  onConfirm,
+}: {
+  action: RowAction
+  busyElsewhere: boolean
+  document: UploadedDocument
+  onAsk: () => void
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  if (action === null) {
+    return (
+      <Button
+        aria-label={`Delete ${document.filename}`}
+        disabled={busyElsewhere}
+        onClick={onAsk}
+        size="sm"
+        variant="ghost"
+      >
+        Delete
+      </Button>
+    )
+  }
+
+  if (action.kind === 'deleting') {
+    return (
+      <Button loading size="sm" variant="danger">
+        Deleting
+      </Button>
+    )
+  }
+
+  return (
+    <div className="documents__confirm">
+      {action.kind === 'confirming' ? (
+        <span className="documents__question">Delete permanently?</span>
+      ) : (
+        <span className="documents__question" role="alert">
+          {action.message}
+        </span>
+      )}
+      <Button
+        aria-label={`${action.kind === 'failed' ? 'Try deleting' : 'Confirm deleting'} ${document.filename}`}
+        onClick={onConfirm}
+        size="sm"
+        variant="danger"
+      >
+        {action.kind === 'failed' ? 'Try again' : 'Delete'}
+      </Button>
+      <Button onClick={onCancel} size="sm" variant="ghost">
+        Cancel
+      </Button>
     </div>
   )
 }

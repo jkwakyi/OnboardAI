@@ -1,11 +1,9 @@
 /**
  * The Documents API, as the Admin Upload Page calls it (ON-42).
  *
- * The contracts give three endpoints to this page: `POST /api/documents`,
- * `GET /api/documents` and `DELETE /api/documents/{id}`. Only POST exists
- * on the server today — listing and deleting are ON-16 — so only POST is
- * here. A client function for an endpoint that returns 404 is worse than
- * no function: it looks callable.
+ * The contracts give three endpoints to this page, and all three are here:
+ * `POST /api/documents` to upload, `GET /api/documents` to list what has
+ * been uploaded, and `DELETE /api/documents/{id}` to remove one.
  *
  * The response shape is the backend's `DocumentResponse` and nothing more.
  * Notably it carries **no status field**, and neither do the contracts,
@@ -21,7 +19,7 @@ import type { UploadOptions } from './upload'
 export interface UploadedDocument {
   id: number
   filename: string
-  /** `application/pdf` or `text/plain`, as the server settled it. */
+  /** `pdf` or `txt`, as the server settled it from the file's own bytes. */
   content_type: string
   size_bytes: number
   /** ISO 8601, from the server's clock. */
@@ -54,4 +52,22 @@ export function uploadDocument(
   form.append(FILE_FIELD, file)
 
   return client.upload<UploadedDocument>('/documents', form, options)
+}
+
+/** Every uploaded document, newest first, as the server orders them. */
+export function listDocuments(
+  client: ApiClient,
+  options: { signal?: AbortSignal } = {},
+): Promise<UploadedDocument[]> {
+  return client.request<UploadedDocument[]>('/documents', { signal: options.signal })
+}
+
+/**
+ * Delete one document: its file, its sections and its search vectors.
+ *
+ * Resolves with nothing (the server answers 204). A 404 means the document
+ * was already gone, which callers can treat as done.
+ */
+export function deleteDocument(client: ApiClient, id: number): Promise<void> {
+  return client.request<void>(`/documents/${id}`, { method: 'DELETE' })
 }
