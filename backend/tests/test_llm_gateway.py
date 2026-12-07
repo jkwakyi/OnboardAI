@@ -22,6 +22,7 @@ from app.services.llm.gateway import (
     MAX_PROMPT_CHARACTERS,
     MAX_QUESTION_CHARACTERS,
     MAX_SECTION_CHARACTERS,
+    NOT_COVERED_REASON,
     SECTIONS_HEADER,
     TIMEOUT_SECONDS,
     TRUNCATION_NOTE,
@@ -633,6 +634,142 @@ def test_extra_fields_in_the_output_are_ignored_rather_than_refused():
     )
 
     assert gateway(provider).answer(QUESTION, SECTIONS).fallback is False
+
+
+# --- "the sections do not cover it" is a fallback (ON-72) -------------
+#
+# The instructions used to say "if the sections do not contain the answer,
+# say so", so the model produced prose saying exactly that. Measured on
+# 7 December 2026 against this Gateway: five replies that were nothing but
+# a refusal, each citing a real retrieved section, all came back
+# fallback=False - so the employee was told the handbook does not cover
+# their question AND denied the Send to HR button, which is the one route
+# to a human and it closed exactly when it was needed.
+
+REFUSALS = [
+    "The sections do not contain the answer.",
+    "The provided sections do not contain information about dental cover.",
+    "The sections do not cover sabbatical leave.",
+    "I'm sorry, the documents do not mention paternity pay.",
+    "Unfortunately the handbook does not address this.",
+    "The handbook does not discuss this question. Please contact HR.",
+    "The retrieved sections do not provide an answer to this question.",
+    "The policy does not specify a figure for this.",
+    # The four wordings the first version of the check let through, each
+    # one a widening of the subject rather than of the claim.
+    "These sections do not contain the answer.",
+    "This handbook does not cover sabbatical leave.",
+    "Those documents do not mention paternity pay.",
+    "The sections provided do not cover this.",
+]
+
+REAL_ANSWERS = [
+    "You have 30 days from your start date to enrol in the medical plan.",
+    # Real handbook sentences, from data/handbook/txt as it stood on
+    # 7 December 2026. An answer that quotes the handbook saying what it
+    # does NOT do is the false positive that would do the damage, and
+    # these are the two closest of the 32 negations the handbook carries.
+    "It does not cover sickness, which is dealt with in section 4.3.",
+    "Unused sick days do not carry over and are not paid out on leaving.",
+    # Opens like a refusal and then answers. The reason the check matches
+    # the whole answer or nothing.
+    "The sections do not cover dental cover, but section 5.1 gives you 30 "
+    "days from your start date to enrol in the medical plan.",
+    "The handbook does not set a cap on carry-over for part-time staff; "
+    "section 4.2 gives the five day limit for full-time staff.",
+    "No. Personal devices do not have access to the finance share.",
+    "The policy does not allow personal devices on the finance share, so "
+    "you must use your issued laptop.",
+    "The documents do not have a single answer: section 2.1 covers "
+    "permanent staff and section 2.4 covers contractors.",
+]
+
+
+def test_the_instructions_ask_for_an_empty_answer_rather_than_an_explanation():
+    """Steering the model is the control. The server-side check below is
+    a backstop for a model that explains anyway."""
+    instructions = gateway().build_prompt(QUESTION, SECTIONS).lower()
+    instructions = instructions[: instructions.rindex(SECTIONS_HEADER.lower())]
+
+    assert '{"answer": "", "citations": []}' in instructions
+    assert "do not write a sentence" in instructions
+
+
+def test_an_empty_answer_is_the_hr_fallback():
+    result = gateway(answering({"answer": "", "citations": []})).answer(QUESTION, SECTIONS)
+
+    assert result.fallback is True
+    assert result.reason == NOT_COVERED_REASON
+
+
+def test_a_not_in_the_sections_reply_that_cites_a_real_section_is_a_fallback():
+    """The case ON-72 found. A non-empty answer with a verifiable citation
+    looked like a good answer to every check there was."""
+    refusing = answering(
+        {
+            "answer": "The provided sections do not contain information about dental cover.",
+            "citations": [{"section_id": 11, "heading": "5.1 ELIGIBILITY AND ENROLMENT"}],
+        }
+    )
+
+    result = gateway(refusing).answer(QUESTION, SECTIONS)
+
+    assert result.fallback is True
+    assert result.answer == HR_FALLBACK_MESSAGE
+    assert result.reason == NOT_COVERED_REASON
+    assert result.citations == []
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_an_answer_that_is_only_a_refusal_is_a_fallback(refusal):
+    provider = answering({"answer": refusal, "citations": [{"section_id": 11}]})
+
+    result = gateway(provider).answer(QUESTION, SECTIONS)
+
+    assert result.fallback is True, refusal
+    assert result.reason == NOT_COVERED_REASON
+
+
+@pytest.mark.parametrize("answer", REAL_ANSWERS)
+def test_a_real_answer_is_not_turned_into_a_fallback(answer):
+    """The other half, and the half that would do the damage. A loose
+    phrase match would silence answers the handbook really does give."""
+    provider = answering({"answer": answer, "citations": [{"section_id": 11}]})
+
+    result = gateway(provider).answer(QUESTION, SECTIONS)
+
+    assert result.fallback is False, answer
+    assert result.answer == answer
+
+
+def test_the_not_covered_reason_is_its_own_reason():
+    """ON-24's measurements and anybody reading the log have to be able to
+    tell "the handbook does not cover this" from "the model timed out".
+    Only the first is normal operation."""
+    uncited = answering({"answer": "30 days.", "citations": []})
+    not_a_string = answering({"answer": 42, "citations": []})
+
+    others = {
+        gateway(MockLLM(fail_with="down")).answer(QUESTION, SECTIONS).reason,
+        gateway(MockLLM(raw_response="not json")).answer(QUESTION, SECTIONS).reason,
+        gateway(uncited).answer(QUESTION, SECTIONS).reason,
+        gateway(not_a_string).answer(QUESTION, SECTIONS).reason,
+        gateway(MockLLM()).answer(QUESTION, []).reason,
+    }
+
+    assert NOT_COVERED_REASON not in others
+    assert len(others) == 5
+
+
+def test_malformed_output_is_not_reported_as_the_sections_not_covering_it():
+    """An answer field that is missing, or is a number, is broken output.
+    Reporting it as "the handbook does not cover this" would hide a
+    provider that has started returning rubbish."""
+    for payload in ({"citations": []}, {"answer": 42, "citations": []}, {"answer": None}):
+        result = gateway(answering(payload)).answer(QUESTION, SECTIONS)
+
+        assert result.fallback is True
+        assert result.reason == "the output carried no answer", payload
 
 
 # --- the fallback itself ----------------------------------------------
