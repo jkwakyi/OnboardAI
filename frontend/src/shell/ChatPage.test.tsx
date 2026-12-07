@@ -25,6 +25,8 @@ import { EMPLOYEE_TOKEN, HR_TOKEN, renderApp } from '../test/renderApp'
 import {
   EMPTY_TITLE,
   FALLBACK_LABEL,
+  PRIVACY_NOTICE,
+  SENT_TO_HR_DETAIL,
   SENT_TO_HR_LABEL,
   SEND_TO_HR_LABEL,
   WAITING_LABEL,
@@ -105,6 +107,60 @@ it('opens with nothing asked and says what the answers are drawn from', () => {
 
   expect(screen.getByText(EMPTY_TITLE)).toBeInTheDocument()
   expect(screen.getByText(/documents HR has approved/i)).toBeInTheDocument()
+})
+
+// --- what the page tells people about their questions (ON-76) -----------
+//
+// Every question is stored against the person who asked it, for HR to
+// read (ON-47). People ask an HR assistant things they would not ask a
+// colleague, and the page used to say nothing at all about it.
+
+it('says that questions are saved, and who can read them, before anything is typed', () => {
+  open()
+
+  // A substring, because the notice shares its paragraph with how to
+  // work the box. The paragraph is the field's helper text.
+  expect(screen.getByText(PRIVACY_NOTICE, { exact: false, selector: 'p' })).toBeInTheDocument()
+})
+
+it('is still saying so once the transcript has something in it', async () => {
+  // The notice sits with the box rather than in the empty state, which
+  // is the only version of it that is there when somebody asks a second
+  // question.
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(screen.getByText(PRIVACY_NOTICE, { exact: false, selector: 'p' })).toBeInTheDocument()
+})
+
+it('ties the notice to the question box, so it is heard and not only seen', () => {
+  /**
+   * `aria-describedby` is why this is the field's helper text rather
+   * than a line somewhere above it: a screen reader reads it when the
+   * box takes focus, which is the moment before typing.
+   */
+  open()
+  const box = screen.getByLabelText('Your question')
+
+  const described = (box.getAttribute('aria-describedby') ?? '')
+    .split(' ')
+    .filter(Boolean)
+    .map((id) => document.getElementById(id)?.textContent ?? '')
+    .join(' ')
+
+  expect(described).toContain(PRIVACY_NOTICE)
+})
+
+it('states it in words that cannot quietly change', () => {
+  /**
+   * The literal, so the sentence cannot be softened into saying nothing.
+   * It says what is true today and no more: the questions are saved and
+   * HR can read them. **It must not state a retention period** — how
+   * long they are kept has not been decided, and a page that invents one
+   * is worse than a page that is silent.
+   */
+  expect(PRIVACY_NOTICE).toBe('Questions you ask are saved, and HR administrators can read them.')
 })
 
 it('cannot send an empty question', () => {
@@ -410,16 +466,53 @@ it('sends the chat log id, and not the question', async () => {
   expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: FELL_BACK.id })
 })
 
+/**
+ * The confirmation that replaces the button.
+ *
+ * Found by shape rather than by its wording, because the wording is what
+ * several of these tests are about. The sentence wraps a `<strong>` in a
+ * `<span>`, so both the span and its `<p>` carry the text; the span is
+ * the one that holds the live region.
+ */
+function findConfirmation(): Promise<HTMLElement> {
+  return screen.findByText(
+    (_content, element) =>
+      element?.tagName === 'SPAN' &&
+      (element.textContent ?? '').startsWith(`${SENT_TO_HR_LABEL}.`),
+  )
+}
+
 it('says the question is with HR once it is sent', async () => {
   const user = await askAndFallBack()
   fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
-  expect(await screen.findByText(new RegExp(SENT_TO_HR_LABEL))).toBeInTheDocument()
-  // By selector, because the sentence spans a <strong> inside its
-  // <span>, so both the span and its <p> match the text.
-  expect(screen.getByText(/will reply to you here/i, { selector: 'span' })).toBeInTheDocument()
+  expect(await findConfirmation()).toHaveTextContent(SENT_TO_HR_DETAIL)
+})
+
+it('promises no reply, because there is nowhere for one to arrive', async () => {
+  /**
+   * It used to say "HR has your question and will reply to you here".
+   * Nothing replies: HR reading an escalation is ON-21 and an employee
+   * seeing a reply is ON-22, and neither is built. So the page said the
+   * one thing it could not deliver, and an employee who believed it
+   * waited on this page for something that cannot come (ON-76).
+   */
+  const user = await askAndFallBack()
+  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+
+  const confirmation = await findConfirmation()
+  expect(confirmation.textContent).not.toMatch(/repl/i)
+  expect(confirmation.textContent).not.toMatch(/here/i)
+})
+
+it('confirms the sending in words that cannot quietly change', () => {
+  // The literal, like the fallback wording tests: a promise of a reply
+  // creeping back in has to fail something.
+  expect(SENT_TO_HR_DETAIL).toBe('It is saved for HR to review.')
 })
 
 it('announces that the question reached HR', async () => {
@@ -435,8 +528,7 @@ it('announces that the question reached HR', async () => {
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
-  const confirmation = await screen.findByText(/will reply to you here/i, { selector: 'span' })
-  expect(confirmation).toHaveAttribute('aria-live', 'polite')
+  expect(await findConfirmation()).toHaveAttribute('aria-live', 'polite')
 })
 
 it('replaces the button rather than disabling it', async () => {

@@ -81,11 +81,43 @@ export const EMPTY_DESCRIPTION =
 /** Shown on a turn the AI path declined to answer. */
 export const FALLBACK_LABEL = 'No answer found'
 
+/**
+ * What the page says about where a question goes (ON-76).
+ *
+ * Every question is stored against the person who asked it so that HR
+ * can read it (ON-47), and the page said nothing about it at all. People
+ * ask an HR assistant things they would not ask a colleague, and finding
+ * out afterwards that it was all kept is the kind of surprise that stops
+ * them using it.
+ *
+ * One sentence, and only what is true today. **It states no retention
+ * period**: how long the questions are kept has not been decided, and a
+ * page that invents a number is worse than a page that is quiet about
+ * one. If a period is set, this is where it belongs.
+ */
+export const PRIVACY_NOTICE =
+  'Questions you ask are saved, and HR administrators can read them.'
+
+/** How to work the box, under the box. */
+export const COMPOSER_HELPER = `${PRIVACY_NOTICE} Press Enter to send, Shift+Enter for a new line.`
+
 /** The button, and what replaces it once the question is with HR. */
 export const SEND_TO_HR_LABEL = 'Send to HR'
 export const SENT_TO_HR_LABEL = 'Sent to HR'
-export const SENT_TO_HR_DETAIL =
-  'HR has your question and will reply to you here.'
+
+/**
+ * What the confirmation may claim, which is less than it used to (ON-76).
+ *
+ * It said "HR has your question and will reply to you here". Nothing
+ * replies, and nothing arrives here: HR reading an escalation is ON-21
+ * and an employee seeing a reply is ON-22, and neither is built. An
+ * employee who believed it waited on this page for something that cannot
+ * come — and stopped chasing the answer anywhere it could.
+ *
+ * So it says what did happen and promises nothing. When ON-22 gives a
+ * reply somewhere to appear, this sentence can say so.
+ */
+export const SENT_TO_HR_DETAIL = 'It is saved for HR to review.'
 
 /**
  * What a question is labelled as while it is in flight.
@@ -285,7 +317,11 @@ export default function ChatPage() {
         <FormField
           as="textarea"
           error={tooLong ? `Questions are limited to ${MAX_QUESTION_CHARACTERS} characters.` : undefined}
-          helper="Press Enter to send, Shift+Enter for a new line."
+          /* The field's helper rather than a line of its own, so
+             `aria-describedby` reads the notice out when the box takes
+             focus: that is the moment before typing, which is the only
+             moment it is any use (ON-76). */
+          helper={COMPOSER_HELPER}
           label="Your question"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
