@@ -97,6 +97,11 @@ describe('signing in', () => {
     expect(url).toMatch(/\/api\/auth\/login$/)
     expect(options.method).toBe('POST')
     expect(JSON.parse(options.body as string)).toEqual({ email: EMAIL, password: PASSWORD })
+    // The request having been made is not the end of the sign-in: the
+    // reply is a usable token, so the page still has a token to store and
+    // a page to go to. Waiting for that here keeps the write inside this
+    // test rather than in whichever one runs next.
+    await screen.findByRole('heading', { name: 'Chat' })
   })
 
   it('lands on the chat page', async () => {
@@ -262,6 +267,16 @@ describe('when signing in does not work', () => {
         headers: { 'Content-Type': 'application/json' },
       }),
     )
+
+    // And the sign-in that releases finishes here, inside the test that
+    // started it. Resolving the fetch hands the page a usable token, which
+    // it stores and then navigates on; left un-awaited that work runs after
+    // this test has ended, and whether it lands before or after the
+    // `afterEach` that clears storage is down to scheduling. A token that
+    // lands after it leaves the next test rendering as somebody already
+    // signed in, which is a login page that never appears and an
+    // assertion about a field that is not there.
+    await screen.findByRole('heading', { name: 'Chat' })
   })
 })
 
