@@ -46,7 +46,7 @@ ESCALATIONS = "/api/escalations"
 
 FALLBACK_ANSWER = (
     "I could not find an answer to that in the approved HR documents. "
-    "Please send the question to HR and someone will reply to you here."
+    "You can send this question to HR."
 )
 
 
