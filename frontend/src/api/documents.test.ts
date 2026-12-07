@@ -4,11 +4,16 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createApiClient } from './client'
-import { FILE_FIELD, uploadDocument } from './documents'
+import { FILE_FIELD, deleteDocument, listDocuments, uploadDocument } from './documents'
 
 function clientThatRecords() {
   const upload = vi.fn().mockResolvedValue({ id: 1 })
   return { client: { request: vi.fn(), upload, token: null }, upload }
+}
+
+function clientThatAnswers(answer: unknown) {
+  const request = vi.fn().mockResolvedValue(answer)
+  return { client: { request, upload: vi.fn(), token: null }, request }
 }
 
 describe('uploading a document', () => {
@@ -110,5 +115,102 @@ describe('the client’s own upload method', () => {
     expect(uploadImpl).toHaveBeenCalledWith(
       expect.objectContaining({ token: 'a-token', onUnauthorised }),
     )
+  })
+})
+
+/** One row of what `GET /api/documents` answers, in the backend's shape. */
+const LISTED = {
+  id: 12,
+  filename: 'handbook.pdf',
+  content_type: 'pdf',
+  size_bytes: 2048,
+  uploaded_at: '2026-11-14T09:00:00Z',
+  section_count: 9,
+}
+
+describe('listing the documents', () => {
+  it('gets the endpoint the contracts name', async () => {
+    const { client, request } = clientThatAnswers([LISTED])
+
+    await listDocuments(client)
+
+    expect(request).toHaveBeenCalledWith('/documents', { method: 'GET', signal: undefined })
+  })
+
+  it('returns the rows in the order the server sent them', async () => {
+    // Not re-sorted here. The server breaks a tie on the row id, which
+    // this has no opinion about, so sorting again would be a second
+    // answer to the same question and the two would drift apart.
+    const { client } = clientThatAnswers([
+      { ...LISTED, id: 3 },
+      { ...LISTED, id: 9 },
+      { ...LISTED, id: 7 },
+    ])
+
+    const listed = await listDocuments(client)
+
+    expect(listed.map((row) => row.id)).toEqual([3, 9, 7])
+  })
+
+  it('keeps the section count, which is what the status is drawn from', async () => {
+    const { client } = clientThatAnswers([{ ...LISTED, section_count: 0 }])
+
+    const listed = await listDocuments(client)
+
+    expect(listed[0].section_count).toBe(0)
+  })
+
+  it('passes an abort signal through', async () => {
+    const { client, request } = clientThatAnswers([])
+    const signal = new AbortController().signal
+
+    await listDocuments(client, { signal })
+
+    expect(request).toHaveBeenCalledWith('/documents', { method: 'GET', signal })
+  })
+})
+
+describe('deleting a document', () => {
+  it('sends a DELETE to the document’s own path', async () => {
+    const { client, request } = clientThatAnswers(undefined)
+
+    await deleteDocument(client, 12)
+
+    expect(request).toHaveBeenCalledWith('/documents/12', {
+      method: 'DELETE',
+      signal: undefined,
+    })
+  })
+
+  it('does not put the id in a query string or a body', async () => {
+    // The contracts put it in the path: DELETE /api/documents/{id}. A
+    // body on a DELETE is ignored by some servers and an id in a query
+    // string would delete whatever the default is - which is nothing
+    // here, and would read as a success.
+    const { client, request } = clientThatAnswers(undefined)
+
+    await deleteDocument(client, 12)
+
+    const [path, options] = request.mock.calls[0] as [string, { body?: unknown }]
+    expect(path).toBe('/documents/12')
+    expect(options.body).toBeUndefined()
+  })
+
+  it('passes an abort signal through', async () => {
+    const { client, request } = clientThatAnswers(undefined)
+    const signal = new AbortController().signal
+
+    await deleteDocument(client, 4, { signal })
+
+    expect(request).toHaveBeenCalledWith('/documents/4', { method: 'DELETE', signal })
+  })
+
+  it('lets the refusal through rather than swallowing it', async () => {
+    // A 404 means the list is stale, and the page can only say so if the
+    // failure reaches it.
+    const request = vi.fn().mockRejectedValue(new Error('There is no document 12.'))
+    const client = { request, upload: vi.fn(), token: null }
+
+    await expect(deleteDocument(client, 12)).rejects.toThrow('There is no document 12.')
   })
 })
