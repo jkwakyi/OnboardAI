@@ -141,6 +141,23 @@ def test_clearing_a_key_nobody_has_failed_on_is_harmless(limiter):
     limiter.clear("someone")
 
 
+def test_clearing_one_key_leaves_every_other_key_counting(limiter):
+    """The login depends on this (ON-73).
+
+    A successful login clears the counter for the one client and address it
+    proves and deliberately leaves that client's own ceiling alone, so
+    `clear` must forget exactly the key it is handed and nothing near it.
+    """
+    fail(limiter, "pair", 3)
+    fail(limiter, "the client's ceiling", 3)
+
+    limiter.clear("pair")
+
+    limiter.check("pair")
+    with pytest.raises(TooManyAttempts):
+        limiter.check("the client's ceiling")
+
+
 def test_reset_forgets_everything(limiter):
     fail(limiter, "a", 3)
     fail(limiter, "b", 3)
@@ -189,6 +206,60 @@ def test_the_key_dropped_is_the_least_recently_failed(clock):
     with pytest.raises(TooManyAttempts):
         limiter.check("old")
     limiter.check("recent")
+
+
+# --- a limit per key (ON-73) -------------------------------------------
+
+
+def test_a_key_can_be_held_to_a_looser_limit_than_the_limiter_s_own(limiter):
+    """One limiter holds counters that are not all worth the same.
+
+    The login counts a client guessing at one address, and separately
+    counts every client's failures against that address. The second cannot
+    use the first's limit: reaching it is how a stranger locks the
+    account's owner out, so it is a far looser ceiling on the same object.
+    """
+    fail(limiter, "an address", 3)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address")
+
+    limiter.check("an address", limit=30)
+
+
+def test_the_looser_limit_still_runs_out(limiter):
+    """A ceiling, not an exemption."""
+    fail(limiter, "an address", 30)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address", limit=30)
+
+
+def test_a_tighter_limit_for_one_key_is_honoured_too(limiter):
+    fail(limiter, "an address", 1)
+
+    limiter.check("an address")
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address", limit=1)
+
+
+def test_the_override_does_not_change_the_limiter(limiter):
+    """It is a question asked of one key, not a setting."""
+    fail(limiter, "an address", 3)
+
+    limiter.check("an address", limit=30)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address")
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_an_override_below_one_is_refused(limiter, limit):
+    """Nothing is allowed zero failures, and a limit of zero would refuse a
+    key nobody has ever failed on - which reads as a lockout with no cause."""
+    with pytest.raises(ValueError):
+        limiter.check("an address", limit=limit)
 
 
 # --- the obvious misconfigurations -------------------------------------
