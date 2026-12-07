@@ -70,8 +70,10 @@ export function canRetry(failure: unknown): boolean {
   if (failure instanceof NetworkError) return true
   if (failure instanceof ApiError) {
     // 413 too large, 415 wrong type, 422 nothing readable in it, 400
-    // empty or unnamed: all properties of this file.
-    return ![400, 413, 415, 422].includes(failure.status)
+    // empty or unnamed: all properties of this file. 409 is this file
+    // too — it is already uploaded (ON-74), and sending it again gets
+    // the same answer for as long as the first copy is there.
+    return ![400, 409, 413, 415, 422].includes(failure.status)
   }
   return false
 }
