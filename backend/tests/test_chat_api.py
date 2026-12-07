@@ -18,10 +18,12 @@ is the endpoint's own two promises:
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.auth_check import BEARER
@@ -379,32 +381,97 @@ def test_step_9_still_writes_the_chat_after_the_connection_went_back(
     assert db_session.get(ChatLog, returned) is not None
 
 
+def break_the_commit_that_releases(monkeypatch, session) -> list[str]:
+    """Fail the release commit the way a real COMMIT fails.
+
+    **What a real failure looks like, and why `Session.commit` must not be
+    patched to imitate it.** By the time SQLAlchemy issues COMMIT it has
+    already begun a transaction and flushed, so a COMMIT that fails leaves
+    the Session *still holding its connection* and in a state that refuses
+    every further statement - `InvalidRequestError`, "this session is in
+    'prepared' state" - until somebody rolls it back. A fake that raises
+    *instead of* committing leaves none of that: the transaction is
+    untouched and the session is still perfectly usable, so step 9 goes on
+    to succeed whether the endpoint rolls back or not, and the handling
+    this test is named for is never put to the question. That was this
+    test before, and the state it left the session in is one the
+    application cannot be in.
+    `test_the_injected_failure_is_what_a_real_failed_commit_does` keeps
+    this one honest.
+
+    So the failure goes in at the dialect, which is where the DBAPI's
+    COMMIT is actually issued, and SQLAlchemy is left to do what it really
+    does with one. It fails only while no chat log is in the session, which
+    is to say only the release commit: step 9's commit is the request's own
+    work and is meant to succeed.
+
+    Returns the list it records each refused commit in, so a test can tell
+    a passing release from one that was never reached.
+    """
+    dialect = session.get_bind().dialect
+    real_do_commit = dialect.do_commit
+    refused: list[str] = []
+
+    def do_commit(dbapi_connection):
+        if any(isinstance(held, ChatLog) for held in session):
+            return real_do_commit(dbapi_connection)
+        refused.append("release")
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(dialect, "do_commit", do_commit)
+    return refused
+
+
+def test_the_injected_failure_is_what_a_real_failed_commit_does(db_session, monkeypatch):
+    """Guards the fake, which is the thing that was wrong here before.
+
+    This asserts about SQLAlchemy rather than about our code, on purpose:
+    the test below is a test of the failure the application will really
+    meet only for as long as this holds. A commit that fails at the DBAPI
+    leaves the session holding its connection and refusing further SQL,
+    and nothing but a rollback clears it.
+    """
+    break_the_commit_that_releases(monkeypatch, db_session)
+    db_session.execute(select(User)).all()
+    assert db_session.in_transaction()
+
+    with pytest.raises(OperationalError):
+        db_session.commit()
+
+    assert db_session.in_transaction(), "a failed commit does not release the connection"
+    with pytest.raises(InvalidRequestError):
+        db_session.execute(select(User)).all()
+
+    db_session.rollback()
+    assert not db_session.in_transaction()
+
+
 def test_a_failure_handing_the_connection_back_does_not_lose_the_answer(
-    api, accounts, db_session, handbook, aimed_at_north, monkeypatch
+    api, accounts, db_session, handbook, aimed_at_north, watching, monkeypatch
 ):
     """Releasing the connection is housekeeping, not the request.
 
-    Nothing is pending at that point - retrieval only read - so there is
-    nothing to lose if that commit fails, and the rollback behind it ends
-    the transaction just the same. If the database really has gone, step 9
-    is where this request finds out, and it already has the 500 for that;
-    a second place deciding the same thing would be one too many.
+    Nothing is pending at that point - retrieval only read - so a failure
+    there loses nothing, and the rollback behind it is what makes that
+    true rather than a nicety: after a real failed COMMIT the session is
+    still holding its connection and refuses all further SQL, so without
+    the rollback the connection would stay out for the whole of the
+    model's 20 seconds and step 9 would then fail on a session it could
+    not use. If the database really has gone, step 9 is where this request
+    finds out, and it already has the 500 for that; a second place
+    deciding the same thing would be one too many.
     """
-    real_commit = db_session.commit
-
-    def explode():
-        # Only the release, which is the commit reached before the chat
-        # log row exists.
-        if not any(isinstance(held, ChatLog) for held in db_session):
-            raise OperationalError("COMMIT", {}, Exception("not this time"))
-        real_commit()
-
-    monkeypatch.setattr(db_session, "commit", explode)
+    refused = break_the_commit_that_releases(monkeypatch, db_session)
 
     response = ask(api, accounts)
 
+    assert refused == ["release"], "the release commit was never reached"
     assert response.status_code == 200
     assert response.json()["fallback"] is False
+    # The answer reached the employee and the connection still went back.
+    # This is read after the failure, so False here is the rollback's
+    # doing and nothing else's.
+    assert watching.in_transaction == [False]
 
     monkeypatch.undo()
     assert db_session.scalars(select(ChatLog)).one().id == response.json()["id"]
@@ -418,7 +485,8 @@ def test_the_model_is_asked_the_question_either_way(
     `in_transaction == [False]` is also what an endpoint that never
     called the model at all would produce - an empty list fails that
     assertion, but a provider swapped out from under the test would make
-    both of the tests above vacuous in a way neither would report.
+    every assertion on it above vacuous in a way none of them would
+    report.
     """
     ask(api, accounts)
 

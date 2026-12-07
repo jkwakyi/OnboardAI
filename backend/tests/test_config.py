@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 
+import app.db.session as main_database
 from app.config import REPO_ROOT, Settings
 from app.db.session import engine_options
 
@@ -172,16 +173,73 @@ def test_the_pool_size_can_be_changed_from_the_environment(monkeypatch):
     assert settings.db_max_overflow == 0
 
 
-def test_the_configured_pool_size_reaches_the_engine():
-    """The setting is only worth having if `create_engine` is given it."""
-    options = engine_options(
-        "postgresql+psycopg://onboardai:onboardai@localhost:5432/onboardai",
-        Settings(db_pool_size=3, db_max_overflow=1),
-    )
+# How each option `engine_options` returns is read back off the pool of an
+# engine built with it. Two of the three are private attributes because
+# SQLAlchemy publishes no accessor for them; a release that renames one
+# fails these loudly, which is the right way round for tests whose whole
+# point is that the dictionary is not the engine.
+#
+# `future` is absent because there is nothing to read it back from: it is
+# not a pool option, and SQLAlchemy 2.1 ignores it - `Engine._is_future`
+# is False whether or not it was passed - because 2.x has no other
+# behaviour to ask for.
+POOL_READERS = {
+    "pool_pre_ping": lambda pool: pool._pre_ping,
+    "pool_size": lambda pool: pool.size(),
+    "max_overflow": lambda pool: pool._max_overflow,
+}
 
-    assert options["pool_size"] == 3
-    assert options["max_overflow"] == 1
-    assert options["pool_pre_ping"] is True
+
+def test_the_configured_pool_size_reaches_the_engine():
+    """The setting is only worth having if `create_engine` is given it.
+
+    Read off the pool of an engine actually built with these options
+    rather than off the dictionary they arrived in: the dictionary says
+    what was intended and the pool is the only thing that says what the
+    engine will do. SQLAlchemy's own defaults are a pool of five and an
+    overflow of ten, so neither number here can pass by coincidence.
+    """
+    url = "postgresql+psycopg://onboardai:onboardai@localhost:5432/onboardai"
+    settings = Settings(db_pool_size=3, db_max_overflow=1)
+
+    pool = create_engine(url, **engine_options(url, settings)).pool
+
+    assert pool.size() == 3
+    assert pool._max_overflow == 1
+    assert pool._pre_ping is True
+
+
+def test_the_main_database_engine_is_built_with_those_options():
+    """The call site, which the test above does not reach.
+
+    `app/db/session.py` builds one engine at import and that engine is
+    the Main Database for the whole application, so what decides whether
+    any of this is real is whether `create_engine` is given the options
+    *there*. Delete the arguments at that call site and every assertion
+    above stays green.
+
+    Compared against the settings the engine was actually built from
+    rather than a fresh `Settings()`: conftest makes `Settings()` ignore
+    the `.env` file that import time read, so the two can disagree on a
+    machine that configures either of these.
+
+    `pool_pre_ping` is in `engine_options` for every backend and
+    SQLAlchemy's default for it is False, so a dropped argument is red
+    here whatever DATABASE_URL points at. The two pool sizes are checked
+    only when the URL is one that has a pool to size - a SQLite
+    DATABASE_URL is given neither, for the reasons below.
+    """
+    expected = {
+        name: value
+        for name, value in engine_options(
+            main_database._settings.database_url, main_database._settings
+        ).items()
+        if name in POOL_READERS
+    }
+    pool = main_database.engine.pool
+
+    assert expected["pool_pre_ping"] is True
+    assert {name: POOL_READERS[name](pool) for name in expected} == expected
 
 
 def test_sqlite_is_not_given_a_pool_size():

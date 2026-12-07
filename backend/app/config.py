@@ -216,10 +216,26 @@ class Settings(BaseSettings):
     section_max_characters: int = 1500
     section_min_characters: int = 200
 
-    # Login API (ON-37): how often one address, or one client, may fail
-    # before being asked to wait. Checked before any password hashing, so
-    # it limits both guessing and the CPU a caller can make the server
-    # spend. In process, so per worker (TD-20).
+    # Login API (ON-37, ON-73): how many failures one client may make at
+    # one email address before that pair is refused for the rest of the
+    # window. It is the tight limit because of what spending it costs -
+    # that one machine at that one address, and nobody else.
+    #
+    # The Login API derives its two aggregate ceilings from this number
+    # rather than giving them settings of their own: ten times it, so 100
+    # failures a window at the shipped values, counted once per client
+    # across every address it tries and once per address across every
+    # client that tries it. Those are ceilings rather than limits because
+    # a stranger who spent one would refuse people who did nothing - the
+    # lockout this limit originally had. `app/api/auth.py` has which
+    # counter is which, and why a successful login forgives the pair and
+    # the address but never the client.
+    #
+    # Checked before any password hashing, so it limits both guessing and
+    # the CPU a caller can make the server spend. In process, so per
+    # worker (TD-20), and keyed on the peer address of the connection,
+    # which behind a reverse proxy cannot tell two clients apart at all:
+    # these slow guessing down rather than making it impossible.
     login_max_attempts: int = 10
     login_attempt_window_seconds: int = 900
 

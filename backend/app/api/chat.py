@@ -106,11 +106,16 @@ class _ReleasesTheConnection(LLMGateway):
         try:
             self._session.commit()
         except SQLAlchemyError:
-            # Nothing was pending, so nothing is lost; a rollback ends the
-            # transaction just the same and the connection still goes
-            # back. If the database really is gone, step 9 below is where
-            # this request finds out, and it already has the 500 for it -
-            # two places deciding that would be one too many.
+            # The rollback is not tidiness, it is the only way out. A
+            # COMMIT that fails has already begun and flushed, so it
+            # leaves this session still holding its connection and
+            # refusing every further statement until it is rolled back -
+            # which would mean holding the connection across the model's
+            # 20 seconds and then failing step 9 on a session it could
+            # not use. Nothing was pending, so the rollback loses
+            # nothing. If the database really is gone, step 9 below is
+            # where this request finds out, and it already has the 500
+            # for it - two places deciding that would be one too many.
             logger.warning("could not end the retrieval transaction cleanly", exc_info=True)
             self._session.rollback()
         return super().answer(question, sections)
@@ -217,9 +222,11 @@ def ask(
     controller = QAController(gateway=_ReleasesTheConnection(get_provider(), session))
     answer = controller.ask(question, session)
 
-    # Step 9. On a connection taken fresh from the pool: the one retrieval
-    # used went back before the model was asked, and this first statement
-    # begins a new transaction on a new one.
+    # Step 9. On a connection checked out again: the one retrieval used
+    # went back to the pool before the model was asked, so this first
+    # statement begins a new transaction on whichever connection the pool
+    # hands over - the same one, very likely, since the pool keeps them.
+    # What it is not is a connection held while the model thought.
     #
     # Saved before the answer goes back, and inside the request
     # rather than after it, because the response carries the row's id and
