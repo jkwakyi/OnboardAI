@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.db.models import ChatLog, Escalation, User
 from app.services.escalations.service import (
@@ -242,6 +242,8 @@ def _escalation(
     status: str = "open",
     hr_reply: str | None = None,
     minutes_ago: int = 0,
+    escalation_id: int | None = None,
+    created_at: datetime | None = None,
 ) -> Escalation:
     """An escalation straight into the table.
 
@@ -249,13 +251,19 @@ def _escalation(
     its default is the server's clock, SQLite resolves that to the
     second, and rows written inside one test would all share a timestamp
     - so an ordering test would pass whatever the service ordered by.
+
+    `escalation_id` and `created_at` are for the one test that needs two
+    rows sharing a timestamp, with ids that disagree with the order they
+    were written in. Everything else lets the database assign the id and
+    dates the row by `minutes_ago`.
     """
     escalation = Escalation(
+        id=escalation_id,
         user_id=owner.id,
         question=question,
         status=status,
         hr_reply=hr_reply,
-        created_at=datetime.now(UTC) - timedelta(minutes=minutes_ago),
+        created_at=created_at or datetime.now(UTC) - timedelta(minutes=minutes_ago),
     )
     db_session.add(escalation)
     db_session.commit()
@@ -346,16 +354,64 @@ def test_the_longest_wait_is_at_the_top(db_session, people):
     assert [row.escalation.id for row in inbox(db_session)] == [oldest.id, middle.id, newest.id]
 
 
-def test_rows_written_in_the_same_moment_still_come_back_in_order(db_session, people):
-    """`created_at` is the database's clock and SQLite resolves it to the
-    second, so without the id as a tiebreaker the order of a burst of
-    escalations would be whatever the query planner felt like."""
-    first = _escalation(db_session, people["employee"], minutes_ago=0)
-    second = _escalation(db_session, people["employee"], minutes_ago=0)
+def test_rows_written_in_the_same_moment_come_back_by_id(db_session, people):
+    """Two rows with one timestamp: the id is all that is left to order by.
 
-    ordered = [row.escalation.id for row in inbox(db_session)]
+    `created_at` is the database's own clock by default and SQLite
+    resolves `CURRENT_TIMESTAMP` to the second, so a burst of escalations
+    really does share a timestamp in production.
 
-    assert ordered == sorted([first.id, second.id])
+    This one cannot fail on SQLite, and it is kept anyway because it says
+    what the behaviour is meant to be - the test below it is the one that
+    catches the tiebreaker going missing. SQLite scans a table in rowid
+    order, which is id order, so these rows come back sorted by id
+    whether the query asks for it or not. Two attempts at making this
+    test behavioural both passed against an ORDER BY with the id taken
+    out of it.
+    """
+    same_moment = datetime.now(UTC)
+    _escalation(
+        db_session,
+        people["employee"],
+        escalation_id=99,
+        question="Written first",
+        created_at=same_moment,
+    )
+    _escalation(
+        db_session,
+        people["employee"],
+        escalation_id=5,
+        question="Written second",
+        created_at=same_moment,
+    )
+
+    assert [row.escalation.id for row in inbox(db_session)] == [5, 99]
+
+
+def test_the_query_names_the_id_in_its_order_by(db_session, people):
+    """The tiebreaker, asserted against the SQL the service really ran.
+
+    White-box, and the only thing here that can catch its loss: SQLite's
+    rowid habit hides it, and PostgreSQL - which is what the product runs
+    on - has no such habit. There, two escalations sharing a timestamp
+    come back in whatever order the plan produced, so the inbox would
+    reshuffle between two requests and HR would lose their place.
+    """
+    _escalation(db_session, people["employee"])
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db_session.bind, "before_cursor_execute", record)
+    try:
+        inbox(db_session)
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", record)
+
+    ordered = [statement for statement in statements if "ORDER BY" in statement]
+    assert len(ordered) == 1, f"expected one ordered query, got {statements}"
+    assert "escalations.id" in ordered[0].split("ORDER BY")[1]
 
 
 # --- resolving (ON-21, E3) -------------------------------------------------
