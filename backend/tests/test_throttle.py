@@ -141,6 +141,23 @@ def test_clearing_a_key_nobody_has_failed_on_is_harmless(limiter):
     limiter.clear("someone")
 
 
+def test_clearing_one_key_leaves_every_other_key_counting(limiter):
+    """The login depends on this (ON-73).
+
+    A successful login clears the counter for the one client and address it
+    proves and deliberately leaves that client's own ceiling alone, so
+    `clear` must forget exactly the key it is handed and nothing near it.
+    """
+    fail(limiter, "pair", 3)
+    fail(limiter, "the client's ceiling", 3)
+
+    limiter.clear("pair")
+
+    limiter.check("pair")
+    with pytest.raises(TooManyAttempts):
+        limiter.check("the client's ceiling")
+
+
 def test_reset_forgets_everything(limiter):
     fail(limiter, "a", 3)
     fail(limiter, "b", 3)

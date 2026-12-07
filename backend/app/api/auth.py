@@ -18,7 +18,7 @@ would be a field the contracts do not define.
 """
 
 import logging
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -41,47 +41,67 @@ CREDENTIALS_REJECTED = "The email address or password is incorrect."
 
 _settings = get_settings()
 
-# Two counters on the same request, and they are not allowed the same
-# number of failures:
+# Three counters on the same request, and only one of them is tight:
 #
-# * the client - one machine, whatever it is guessing at. The tight limit,
-#   and the one that stops both a word list against one account and a walk
-#   through a list of addresses.
-# * the address - every client at once. A ceiling, not a limit.
+# * the pair - one client guessing at one address. The TIGHT limit, and the
+#   only counter a successful login forgets.
+# * the client - one machine, whatever address it is aiming at. A ceiling.
+# * the address - every client at once. A ceiling.
 #
-# The address used to be tight too, and that made the limiter the attack
-# rather than the defence: ten wrong guesses from anybody at all locked an
-# address for the whole window, and the HR administrator's address is the
-# one address an attacker can be sure exists. Ten requests a quarter of an
-# hour kept HR out of their own system.
+# Which counter gets the tight limit is decided by who a lockout hurts.
+# Spending a pair's allowance refuses that one machine at that one address
+# and nobody else, so it can be tight. Spending an aggregate counter's
+# allowance refuses people who did nothing - every client at one address,
+# or every employee behind one office address - so a stranger must not be
+# able to reach one cheaply, which is what makes it a ceiling rather than a
+# limit. A tight per-address limit is how this endpoint originally let ten
+# wrong guesses from anybody at all keep the HR administrator out of their
+# own system for a quarter of an hour.
 #
-# What fixes that is where the tight limit is spent. Against the client, a
-# lockout costs the attacker their own allowance and leaves the account's
-# owner, at their own machine, with a full one. The ceiling is what keeps
-# that from being a free pass: at the tight per-client limit alone, a
-# thousand machines would each get ten guesses at one account.
+# The pair counter matters because of `clear`, below. The first attempt at
+# this ticket dropped it, reasoning that a pair's failures can never
+# outnumber its client's - true only of counters that nobody resets. A
+# successful login used to reset the client's, every employee has an
+# account, and the attacker chooses when to succeed: nine wrong guesses at
+# hr@, one real login to their own account to hand the client counter back,
+# eleven times round. That put the full hundred failures on HR's address
+# from a single machine and HR's own password came back 429.
 #
-# There is deliberately no third counter for client-and-address together.
-# A pair's failures can never outnumber its client's, so at one tight limit
-# for both it could not refuse a request the client counter had not already
-# refused - a counter that cannot fire, and a dictionary entry per request
-# to maintain it. It would start doing work the moment the client limit was
-# loosened to accommodate an office behind one address, which is the
-# deployment question in `_client_key` rather than a default to pick here.
+# What the pair counter does is cap one client's contribution to the
+# address ceiling at the tight limit, and it can only do that because
+# nothing the attacker controls clears it: clearing pair (client, address)
+# takes a successful login at that address, which is the password they do
+# not have.
 login_limiter = AttemptLimiter(
     limit=_settings.login_max_attempts,
     window_seconds=_settings.login_attempt_window_seconds,
 )
 
-# How much looser the ceiling on one address is than one client's limit:
-# ten clients' worth, so 100 failures in 15 minutes at the shipped
-# settings. High enough that locking somebody out costs ten source
-# addresses rather than one, and low enough that a hundred guesses at one
-# account inside the window is still refused. A multiplier rather than a
-# setting of its own, because a number that has to stay above
-# LOGIN_MAX_ATTEMPTS to mean anything is a number better derived from it
-# than configured next to it.
-ADDRESS_CEILING_MULTIPLIER = 10
+# How much looser the two aggregate ceilings are than the tight per-pair
+# limit: ten tight allowances, so 100 failures in 15 minutes at the shipped
+# settings.
+#
+# On the address that is ten clients' worth, and because the pair counter
+# caps each client at the tight limit it takes ten distinct source
+# addresses to reach rather than one. On the client it is ten accounts'
+# worth: one machine gets at most ten guesses at any single address, and at
+# most a hundred failures in total per window however many addresses it
+# spreads them over.
+#
+# Both of those hold only as far as `_client_key` can tell one machine from
+# another, which is a peer address and nothing stronger. Ten source
+# addresses are cheap for anybody with an IPv6 /64 or a cloud account, and
+# behind a reverse proxy there is one client as far as this file is
+# concerned - so these are limits that slow guessing down, not limits that
+# make it impossible. `_client_key` has what that costs, case by case. The
+# counters are also in process and bounded in number, so a restart, a
+# second worker or enough unrelated traffic to cycle `AttemptLimiter`'s
+# table forgets them; the limiter's own docstring has that.
+#
+# A multiplier rather than a setting of its own, because a number that has
+# to stay above LOGIN_MAX_ATTEMPTS to mean anything is better derived from
+# it than configured next to it.
+CEILING_MULTIPLIER = 10
 
 
 class LoginRequest(BaseModel):
@@ -116,38 +136,71 @@ def _client_key(request: Request) -> str:
     turn the per-client limit into decoration - and this application has no
     proxy configuration to say which hop, if any, could be believed.
 
-    What that costs, stated rather than assumed:
+    Which makes every limit keyed on it best-effort, and it is worth
+    saying what that costs rather than assuming it:
 
-    * Behind a proxy every request appears to come from the proxy, so the
-      per-client counters become one shared counter. The address ceiling is
-      what still holds in that case, and keyed-to-the-proxy counters are
-      why the ceiling cannot be tight.
-    * Several employees behind one office address share a client counter,
-      so ten failures between them refuse the eleventh for all of them
-      until the window slides.
+    * **Behind a reverse proxy this cannot tell clients apart at all**, and
+      two of the three counters stop meaning what they are named. Every
+      request appears to come from the proxy, so the pair counter becomes
+      one tight counter shared by everybody - which is this ticket's own
+      lockout, scoped to one address: ten wrong guesses at hr@ from
+      anywhere would refuse HR too. The client ceiling becomes a
+      deployment-wide one, so a hundred failures from anywhere refuse
+      everybody. Only the address ceiling, which already counted every
+      client, still means what it says. Nothing in this file can detect
+      that deployment; telling the hops apart means a configured trusted
+      proxy, which is a deployment question to ask rather than a header to
+      believe.
+    * Several employees behind one office address are one client here, so
+      they share the client ceiling - a hundred failures between them in
+      the window refuses the next one for all of them - and they share each
+      pair counter, so ten failures at one address refuses that address for
+      all of them.
     * An attacker with many source addresses - a botnet, a cloud range, any
-      IPv6 /64 - gets a fresh allowance per address. They have to spend ten
-      of them to reach the ceiling on one account.
-
-    Fixing the first two means trusting a configured proxy hop, which is a
-    deployment question to ask rather than a header to believe.
+      IPv6 /64 - gets a fresh pair and client allowance per address, so the
+      ten distinct addresses the address ceiling costs them are cheap. The
+      ceiling slows distributed guessing; it does not stop somebody who can
+      pay for addresses.
     """
     return f"client:{request.client.host if request.client else 'unknown'}"
 
 
-def _attempt_keys(request: Request, email: str) -> tuple[tuple[str, int], ...]:
-    """The counters this request is measured against, each with its limit.
+class _Counters(NamedTuple):
+    """The counters one login attempt is measured against.
 
-    The client, tightly, and the address it is aiming at, loosely. Checked
-    and recorded in this order, so a caller who has spent their own
-    allowance is told so by their own counter rather than by the address's.
+    `checked` is all of them with the limit each is held to, most specific
+    first, so a caller who has spent their own allowance at this address is
+    told so by their own counter rather than by one that strangers share.
+
+    `forgiven` is the subset a successful login clears, and it is
+    deliberately not all of them - see `login`.
     """
+
+    pair: tuple[str, int]
+    client: tuple[str, int]
+    address: tuple[str, int]
+
+    @property
+    def checked(self) -> tuple[tuple[str, int], ...]:
+        return (self.pair, self.client, self.address)
+
+    @property
+    def forgiven(self) -> tuple[str, ...]:
+        return (self.pair[0], self.address[0])
+
+
+def _counters_for(request: Request, email: str) -> _Counters:
+    """This request's counters: the pair tightly, the aggregates loosely."""
     address = normalise_email(email)
     client = _client_key(request)
     tight = _settings.login_max_attempts
-    return (
-        (client, tight),
-        (f"address:{address}", tight * ADDRESS_CEILING_MULTIPLIER),
+    ceiling = tight * CEILING_MULTIPLIER
+    # The host in a client key comes from the socket, so it never contains
+    # the separator and a pair key cannot be spelled by any other pair.
+    return _Counters(
+        pair=(f"pair:{client}|{address}", tight),
+        client=(client, ceiling),
+        address=(f"address:{address}", ceiling),
     )
 
 
@@ -166,12 +219,12 @@ def login(
     session: Annotated[Session, Depends(get_session)],
 ) -> LoginResponse:
     """Check credentials and issue a login token."""
-    attempts = _attempt_keys(request, credentials.email)
+    counters = _counters_for(request, credentials.email)
 
     # Before any hashing. A limit checked afterwards still spends a quarter
     # of a second of one core on every refused request, which is the second
     # half of what this limit is for.
-    for key, limit in attempts:
+    for key, limit in counters.checked:
         try:
             login_limiter.check(key, limit=limit)
         except TooManyAttempts as refused:
@@ -184,7 +237,7 @@ def login(
 
     user = authenticate(session, credentials.email, credentials.password)
     if user is None:
-        for key, _ in attempts:
+        for key, _ in counters.checked:
             login_limiter.record_failure(key)
         # The address is logged; the password is not, here or anywhere.
         logger.info("rejected a login for %s", normalise_email(credentials.email))
@@ -193,7 +246,19 @@ def login(
             detail=CREDENTIALS_REJECTED,
         )
 
-    for key, _ in attempts:
+    # A success forgets what it proves, and nothing else. Holding this
+    # address's password says the failures at this address from this
+    # machine were typos, and it says the same about the address's own
+    # ceiling: the owner is at the keyboard, so whatever failed there
+    # before either was noise or was a guesser who never got in. Neither
+    # key can be cleared without the password, so neither is a lever.
+    #
+    # The client's ceiling is NOT forgiven. A success at one address says
+    # nothing about the failures this machine aimed at other addresses, and
+    # the attacker is the one who decides when to succeed - clearing it is
+    # the reset that let one machine walk the address ceiling up nine
+    # failures at a time.
+    for key in counters.forgiven:
         login_limiter.clear(key)
     logger.info("issued a login token to user %s (%s)", user.id, user.role)
     return LoginResponse(token=token_for(user))

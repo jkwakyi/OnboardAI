@@ -11,7 +11,7 @@ import hashlib
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.auth import CREDENTIALS_REJECTED, login_limiter
+from app.api.auth import CEILING_MULTIPLIER, CREDENTIALS_REJECTED, login_limiter
 from app.db.session import get_session
 from app.main import create_app
 from app.services.auth import MAX_PASSWORD_BYTES, ensure_account, read_token
@@ -22,6 +22,14 @@ HR_EMAIL = "hr@onboardai.example"
 HR_PASSWORD = "another development password"
 
 LOGIN = "/api/auth/login"
+
+# The shipped LOGIN_MAX_ATTEMPTS, which is the tight limit on one client
+# guessing at one address, and the looser ceiling the endpoint derives from
+# it for its two aggregate counters. Derived here rather than written out,
+# so these loops follow the multiplier if it ever changes; the numbers
+# themselves are pinned by the tests below that count to them.
+TIGHT = 10
+CEILING = TIGHT * CEILING_MULTIPLIER
 
 
 def client_from(application, host: str = "testclient") -> TestClient:
@@ -231,11 +239,22 @@ def test_a_successful_login_clears_the_count(api):
 
 def test_the_limit_counts_a_varied_address_against_the_client_too(api):
     """Otherwise a limit per address is no limit at all: an attacker works
-    through a list of addresses and never trips it."""
-    for index in range(10):
-        api.post(LOGIN, json={"email": f"nobody-{index}@onboardai.example", "password": "wrong"})
+    through a list of addresses and never trips it.
 
-    refused = api.post(LOGIN, json={"email": "nobody-99@onboardai.example", "password": "wrong"})
+    What the client is held to is a ceiling rather than the tight limit
+    (ON-73), because spending it refuses every employee behind an office
+    address - so it is a hundred failures at the shipped settings and not
+    ten. It is a hard hundred: nothing the caller does resets it.
+    """
+    for index in range(CEILING):
+        assert (
+            api.post(
+                LOGIN, json={"email": f"nobody-{index}@onboardai.example", "password": "wrong"}
+            ).status_code
+            == 401
+        )
+
+    refused = api.post(LOGIN, json={"email": "nobody-last@onboardai.example", "password": "wrong"})
 
     assert refused.status_code == 429
 
@@ -243,17 +262,17 @@ def test_the_limit_counts_a_varied_address_against_the_client_too(api):
 def test_a_forged_forwarded_header_does_not_buy_a_fresh_allowance(api):
     """Anyone can set X-Forwarded-For, so it is not what the client limit
     is keyed on."""
-    for index in range(10):
+    for index in range(CEILING):
         api.post(
             LOGIN,
             json={"email": f"nobody-{index}@onboardai.example", "password": "wrong"},
-            headers={"X-Forwarded-For": f"10.0.0.{index}"},
+            headers={"X-Forwarded-For": f"10.0.{index // 256}.{index % 256}"},
         )
 
     refused = api.post(
         LOGIN,
-        json={"email": "nobody-99@onboardai.example", "password": "wrong"},
-        headers={"X-Forwarded-For": "10.0.0.99"},
+        json={"email": "nobody-last@onboardai.example", "password": "wrong"},
+        headers={"X-Forwarded-For": "10.0.255.255"},
     )
 
     assert refused.status_code == 429
@@ -324,6 +343,37 @@ def test_another_client_still_gets_its_own_allowance_at_that_address(api_app):
     assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
 
 
+def test_one_client_cannot_lock_an_address_out_by_logging_in_between(api_app):
+    """The hole the first attempt at this left open.
+
+    A success forgets failures, and the attacker chooses when to succeed.
+    With nothing counting a client *and* an address together, one source
+    address walks the ceiling up nine failures at a time: nine wrong
+    guesses at HR, then one real login to the attacker's own account, which
+    hands their client counter back. Eleven rounds put ninety-nine failures
+    on HR's address without the client counter ever reaching its limit, and
+    the hundredth locks HR out of their own system from one machine.
+
+    Every employee has an account, so "an account of their own" is not an
+    assumption about the attacker worth making.
+    """
+    attacker = client_from(api_app, STRANGER)
+
+    for _ in range(11):
+        guess(attacker, HR_EMAIL, times=9)
+        assert (
+            attacker.post(
+                LOGIN, json={"email": EMPLOYEE_EMAIL, "password": EMPLOYEE_PASSWORD}
+            ).status_code
+            == 200
+        )
+    guess(attacker, HR_EMAIL)
+
+    hr = client_from(api_app, HR_MACHINE)
+
+    assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
+
+
 def test_the_ceiling_on_one_address_is_far_above_one_clients_limit(api_app):
     """Nine machines' worth of failures is not yet a lockout.
 
@@ -359,17 +409,61 @@ def test_distributed_guessing_at_one_address_is_still_refused(api_app):
     assert int(refused.headers["Retry-After"]) >= 1
 
 
-def test_one_client_working_through_addresses_still_trips_its_own_limit(api_app):
-    """Counting the client with the address must not have loosened this.
+def test_a_success_does_not_hand_a_client_back_its_own_ceiling(api_app):
+    """What a successful login must *not* forget (ON-73).
 
-    Per-pair counting alone would give an attacker ten guesses at every
-    address in the company for free.
+    The client's ceiling is the only counter bounding how many addresses
+    one machine may fail against - per-pair counting alone would give an
+    attacker ten guesses at every address in the company - and a success
+    proves nothing about any address except the one it was at. Forgetting
+    it on success is the reset the attacker owns, because they decide when
+    to log in to their own account.
+
+    So a real login halfway up the ceiling buys nothing: the failure after
+    the hundredth is still refused.
     """
     spraying = client_from(api_app, STRANGER)
-    for index in range(10):
+    half = CEILING // 2
+
+    for index in range(half):
         assert guess(spraying, f"nobody-{index}@onboardai.example") == 401
 
-    assert guess(spraying, "nobody-99@onboardai.example") == 429
+    assert (
+        spraying.post(
+            LOGIN, json={"email": EMPLOYEE_EMAIL, "password": EMPLOYEE_PASSWORD}
+        ).status_code
+        == 200
+    )
+
+    for index in range(half, CEILING):
+        assert guess(spraying, f"nobody-{index}@onboardai.example") == 401
+
+    assert guess(spraying, "nobody-last@onboardai.example") == 429
+
+
+def test_the_owner_logging_in_clears_the_ceiling_on_their_address(api_app):
+    """And what a successful login should forget.
+
+    The address ceiling is there to slow strangers, and the one person it
+    must never refuse is whoever holds the password. A success at an
+    address is proof the owner is there, so the failures piled up at it
+    stop counting - and that cannot be a lever for anybody, because
+    clearing it takes the password.
+
+    Ninety failures from nine machines, HR signs in, then ten more from a
+    tenth machine. That is a hundred failures inside the window and HR is
+    still not locked out, because the first ninety stopped counting the
+    moment HR proved who they were.
+    """
+    for index in range(9):
+        assert guess(client_from(api_app, f"203.0.113.{index}"), HR_EMAIL, times=TIGHT) == 401
+
+    hr = client_from(api_app, HR_MACHINE)
+    assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
+
+    assert guess(client_from(api_app, "203.0.113.90"), HR_EMAIL, times=TIGHT) == 401
+
+    assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
 
 
 # --- what a refused password costs (ON-73) -----------------------------
