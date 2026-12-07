@@ -30,8 +30,9 @@ import {
   WAITING_LABEL,
   canRetry,
   citationLabels,
+  messageFor,
 } from './ChatPage'
-import { ApiError, NetworkError } from '../api'
+import { ApiError, NetworkError, UNKNOWN_MESSAGE } from '../api'
 
 /** What the backend actually answers with, from ON-47's `AskResponse`. */
 const ANSWERED = {
@@ -612,6 +613,123 @@ it('reports an unreachable server rather than failing silently', async () => {
   await ask()
 
   expect(await screen.findByRole('alert')).toHaveTextContent(/could not be reached/i)
+})
+
+// --- a failure nobody planned for --------------------------------------------
+//
+// `ApiError` and `NetworkError` are the two the API client promises. Both
+// of these are something else: a request the browser aborted, which the
+// client rethrows untouched by design, and a `TypeError` from a reply
+// whose headers could not be read. Rethrown out of an async event handler
+// they reach nowhere React can render, and the turn sits in "Searching
+// the HR documents…" for ever with nothing to press.
+
+/** A reply that breaks while the client is reading it. */
+function unreadableResponse(status = 500): Response {
+  return {
+    ok: false,
+    status,
+    headers: {
+      get: () => {
+        throw new TypeError('headers are not available')
+      },
+    },
+    json: async () => ({ detail: 'Server fell over.' }),
+  } as unknown as Response
+}
+
+it('turns a failure of a kind it has never seen into a turn that can be retried', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  open()
+  const user = await ask('How many company holidays are there?')
+
+  // Not stuck: the turn failed, said so, and offers a way forward.
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.queryByText(WAITING_LABEL)).not.toBeInTheDocument()
+
+  const again = await screen.findByRole('button', { name: 'Try again' })
+  await user.click(again)
+  expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+
+  // And it is not swallowed: a bug nobody can see is a bug nobody fixes.
+  expect(logged).toHaveBeenCalled()
+})
+
+it('recovers from an aborted request, which the client rethrows untouched', async () => {
+  /**
+   * The client's one documented escape hatch: an abort is the caller's
+   * own doing, so it comes back as a `DOMException` rather than either of
+   * the two classes this page used to check for. Anything that cancels a
+   * request in the browser produces one.
+   */
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  fetchMock.mockImplementationOnce(() =>
+    Promise.reject(new DOMException('aborted', 'AbortError')),
+  )
+  open()
+  await ask()
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+})
+
+it('does not show an employee a message written for a developer', async () => {
+  /**
+   * A thrown `TypeError` carries wording like "undefined is not a
+   * function", which tells an employee nothing and reads as though they
+   * broke something. The two classes the client raises are worded for a
+   * person, so theirs is shown as it is.
+   */
+  expect(messageFor(new TypeError('x.y is not a function'))).toBe(UNKNOWN_MESSAGE)
+  expect(messageFor('a string nobody should have thrown')).toBe(UNKNOWN_MESSAGE)
+  expect(messageFor(new ApiError(500, 'The answer could not be recorded.'))).toBe(
+    'The answer could not be recorded.',
+  )
+  expect(messageFor(new NetworkError('The server could not be reached.'))).toBe(
+    'The server could not be reached.',
+  )
+})
+
+it('treats a failure it does not recognise as worth trying again', () => {
+  /**
+   * The opposite of a refusal: nothing is known about it, and "we do not
+   * know it is permanent" has to mean the employee is left a way
+   * forward rather than a dead end.
+   */
+  expect(canRetry(new TypeError('boom'))).toBe(true)
+  expect(canRetry('a string nobody should have thrown')).toBe(true)
+  expect(canRetry(undefined)).toBe(true)
+})
+
+it('keeps an unexpected failure to the turn it happened on', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  open()
+  const user = await ask('First question')
+  await screen.findByText(ANSWERED.answer)
+
+  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  await user.type(screen.getByLabelText('Your question'), 'Second question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+
+  await screen.findByRole('alert')
+  // The answered turn is untouched, and the page still takes questions.
+  expect(screen.getByText(ANSWERED.answer)).toBeInTheDocument()
+  expect(logged).toHaveBeenCalled()
+})
+
+it('reports an unexpected failure to send to HR instead of freezing the button', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const user = await askAndFallBack()
+  fetchMock.mockImplementationOnce(() =>
+    Promise.reject(new DOMException('aborted', 'AbortError')),
+  )
+
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.getByRole('button', { name: SEND_TO_HR_LABEL })).toBeEnabled()
+  expect(logged).toHaveBeenCalled()
 })
 
 it('can ask again after a failure', async () => {

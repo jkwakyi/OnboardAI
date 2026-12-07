@@ -27,6 +27,31 @@ export const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api'
 ).replace(/\/+$/, '')
 
+/**
+ * How long to wait for the backend before giving up (ON-75).
+ *
+ * **Thirty seconds, which is longer than the LLM Gateway's twenty, on
+ * purpose.** The Gateway gives up on the model at twenty seconds and
+ * answers with the HR fallback, so a request still in flight at
+ * twenty-five is a valid answer on its way back; cutting it off at twenty
+ * would turn a slow success into a failure the employee has to retry.
+ * **Do not tidy this down to match the Gateway.**
+ *
+ * Without any limit there was none at all: a backend that accepts the
+ * connection and then says nothing is indistinguishable from a slow one,
+ * and the employee sits in front of "Searching the HR documents…"
+ * forever with nothing to press.
+ */
+export const REQUEST_TIMEOUT_MS = 30_000
+
+/**
+ * What a person is told when the wait ran out.
+ *
+ * It is a `NetworkError`, like any other request that got no answer, so
+ * the pages that already offer a retry for one offer it for this too.
+ */
+export const TIMEOUT_MESSAGE = 'The server took too long to answer. Please try again.'
+
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   /** Sent as JSON. For an upload, pass `formData` instead. */
@@ -79,18 +104,38 @@ export function createApiClient({
     }
 
     let response: Response
+    let expiry: ReturnType<typeof setTimeout> | undefined
     try {
-      response = await fetchImpl(`${baseUrl}${path}`, {
-        method,
-        headers,
-        body: formData ?? (body === undefined ? undefined : JSON.stringify(body)),
-        signal,
-      })
+      // Raced against our own clock rather than aborted through a signal
+      // of our own: `signal` belongs to the caller and is passed through
+      // untouched, and `fetchImpl` is injected, so the clock is the only
+      // thing this can rely on to release whoever is waiting.
+      response = await Promise.race([
+        fetchImpl(`${baseUrl}${path}`, {
+          method,
+          headers,
+          body: formData ?? (body === undefined ? undefined : JSON.stringify(body)),
+          signal,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          expiry = setTimeout(() => {
+            reject(new NetworkError(TIMEOUT_MESSAGE))
+          }, REQUEST_TIMEOUT_MS)
+        }),
+      ])
     } catch (failure) {
+      // Our own timeout, already worded for the person waiting. `fetch`
+      // never throws this class, so it can only have come from above.
+      if (failure instanceof NetworkError) throw failure
       // An aborted request is the caller's own doing, not a network
       // problem, and must not be reported as one.
       if (failure instanceof DOMException && failure.name === 'AbortError') throw failure
       throw new NetworkError(NETWORK_MESSAGE)
+    } finally {
+      // Whatever happened, the clock is no longer wanted: a page asks a
+      // question per turn and a timer left armed for each one fires into
+      // a request that finished long ago.
+      clearTimeout(expiry)
     }
 
     if (response.status === 401) {

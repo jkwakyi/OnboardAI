@@ -23,6 +23,15 @@
  * starts an empty page. Inventing a tenth endpoint to fix that is not
  * this ticket's to do.
  *
+ * **No failure is rethrown from a handler here (ON-75).** The two classes
+ * the API client promises are not the only things that can go wrong — a
+ * bug on this page, a reply the client could not read, an aborted
+ * request — and a throw out of an async event handler reaches nowhere
+ * React can render. The turn then sits in "Searching the HR documents…"
+ * for ever with nothing to press. So every failure becomes a failed turn
+ * the employee can retry, and the unexpected ones are logged for whoever
+ * has to find them.
+ *
  * **The wait can be twenty seconds.** That is the LLM Gateway's timeout
  * and the worst case is a model that never answers, so the pending turn
  * is a visible part of the transcript saying the question is being
@@ -35,6 +44,7 @@ import {
   ApiError,
   MAX_QUESTION_CHARACTERS,
   NetworkError,
+  UNKNOWN_MESSAGE,
   askQuestion,
   sendToHr,
   type ChatAnswer,
@@ -102,7 +112,38 @@ export function canRetry(failure: unknown): boolean {
     // 401 has already signed the person out from the API client.
     return ![401, 422].includes(failure.status)
   }
-  return false
+  // Anything else is a failure nobody planned for, and nothing is known
+  // about it — least of all that it is permanent. A dead end is the one
+  // outcome that cannot be right, so the retry is offered (ON-75).
+  return true
+}
+
+/**
+ * What to show the person for a failure (ON-75).
+ *
+ * `ApiError` and `NetworkError` carry wording written for them — the
+ * backend's own `detail` where it sent one. Anything else carries wording
+ * written for a developer: "undefined is not a function" tells an
+ * employee nothing and reads as though they broke something, so it is
+ * replaced rather than shown.
+ */
+export function messageFor(failure: unknown): string {
+  if (failure instanceof ApiError || failure instanceof NetworkError) return failure.message
+  return UNKNOWN_MESSAGE
+}
+
+/**
+ * Put an unexpected failure where a developer can find it.
+ *
+ * Nothing is rethrown from the handlers below, which is the point: a
+ * throw out of an async event handler reaches nowhere React can render
+ * and leaves the turn frozen. But a failure that is neither reported to
+ * the person nor recorded anywhere is one nobody will ever fix, so the
+ * two expected classes pass quietly and everything else is logged.
+ */
+function reportUnexpected(failure: unknown): void {
+  if (failure instanceof ApiError || failure instanceof NetworkError) return
+  console.error('OnboardAI chat: unexpected failure handling a turn', failure)
 }
 
 /** A citation's two lines: which document, and where in it. */
@@ -145,7 +186,12 @@ export default function ChatPage() {
           ),
         )
       } catch (failure) {
-        if (!(failure instanceof ApiError || failure instanceof NetworkError)) throw failure
+        // Every failure, not only the two the API client promises. A
+        // rethrow from here goes into an async event handler, which is
+        // nowhere React can render it, and the turn then sits in
+        // "Searching the HR documents…" for ever with nothing to press
+        // (ON-75). Whatever it was, it is one failed turn.
+        reportUnexpected(failure)
         setTurns((current) =>
           current.map((turn) =>
             turn.id === id
@@ -153,7 +199,7 @@ export default function ChatPage() {
                   state: 'failed',
                   id,
                   question: asked,
-                  message: failure.message,
+                  message: messageFor(failure),
                   canRetry: canRetry(failure),
                 }
               : turn,
@@ -179,10 +225,12 @@ export default function ChatPage() {
         await sendToHr(api, chatLogId)
         setEscalated((current) => ({ ...current, [chatLogId]: { state: 'sent' } }))
       } catch (failure) {
-        if (!(failure instanceof ApiError || failure instanceof NetworkError)) throw failure
+        // As above: any failure leaves the button there to press again,
+        // because a rethrow leaves it spinning for ever instead.
+        reportUnexpected(failure)
         setEscalated((current) => ({
           ...current,
-          [chatLogId]: { state: 'failed', message: failure.message },
+          [chatLogId]: { state: 'failed', message: messageFor(failure) },
         }))
       }
     },
