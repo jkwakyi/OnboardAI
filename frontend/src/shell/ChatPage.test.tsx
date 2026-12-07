@@ -46,11 +46,23 @@ const ANSWERED = {
   fallback: false,
 }
 
+/**
+ * What the Gateway answers with when it declines (ON-76).
+ *
+ * The second sentence used to be "Please send the question to HR and
+ * someone will reply to you here." Nothing replies and nothing arrives
+ * here — HR reading an escalation is ON-21 and an employee seeing a
+ * reply is ON-22, and neither is built — so the Gateway's wording now
+ * offers the button and promises nothing. This fixture is the page's
+ * input, so it has to be the sentence the backend actually sends;
+ * keeping the old one here pinned the promise in place while the test
+ * named after removing it passed.
+ */
 const FELL_BACK = {
   id: 13,
   answer:
     'I could not find an answer to that in the approved HR documents. ' +
-    'Please send the question to HR and someone will reply to you here.',
+    'You can send this question to HR.',
   citations: [],
   fallback: true,
 }
@@ -498,15 +510,29 @@ it('promises no reply, because there is nowhere for one to arrive', async () => 
    * seeing a reply is ON-22, and neither is built. So the page said the
    * one thing it could not deliver, and an employee who believed it
    * waited on this page for something that cannot come (ON-76).
+   *
+   * **Read over the whole card, not the confirmation alone.** The
+   * promise was in two places: the confirmation, and the fallback answer
+   * printed straight above the button, which comes from the Gateway. An
+   * earlier version of this test scoped these assertions to the
+   * confirmation's `<span>` and passed with "someone will reply to you
+   * here" on screen in larger and earlier text. A test named for a
+   * promise the page does not make has to fail if any part of the card
+   * makes it.
    */
   const user = await askAndFallBack()
   fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+  await findConfirmation()
 
-  const confirmation = await findConfirmation()
-  expect(confirmation.textContent).not.toMatch(/repl/i)
-  expect(confirmation.textContent).not.toMatch(/here/i)
+  const card = screen.getByRole('region', { name: /you asked/i })
+  // That the answer is inside what is being read, so the two negatives
+  // below are made over the card's real text rather than over nothing.
+  expect(card).toHaveTextContent(FELL_BACK.answer)
+  expect(card.textContent).not.toMatch(/repl/i)
+  // The word, so "there" and "where" do not count as promises.
+  expect(card.textContent).not.toMatch(/\bhere\b/i)
 })
 
 it('confirms the sending in words that cannot quietly change', () => {
