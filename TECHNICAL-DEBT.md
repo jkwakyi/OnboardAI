@@ -54,6 +54,15 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-35](#td-35--one-escalation-per-question-is-a-convention-not-a-constraint) | One escalation per question is a convention, not a constraint | Storage | Open |
 | [TD-36](#td-36--a-cold-model-load-outlasts-the-gateways-timeout) | A cold model load outlasts the Gateway's timeout | AI Chatbot Module | Open |
 | [TD-37](#td-37--the-alpha-smoke-test-is-not-run-by-ci) | The alpha smoke test is not run by CI | Testing | Open |
+| [TD-38](#td-38--the-90-day-chat-retention-is-stated-but-not-enforced) | The 90-day chat retention is stated but not enforced | Logging | Open |
+| [TD-39](#td-39--the-refusal-backstop-is-matched-on-wording) | The refusal backstop is matched on wording | AI Chatbot Module | Accepted |
+| [TD-40](#td-40--a-duplicate-upload-is-caught-by-name-and-size-rather-than-content) | A duplicate upload is caught by name and size rather than content | Document Upload | Open |
+| [TD-41](#td-41--retrying-an-embedding-batch-lengthens-the-worst-upload-wait) | Retrying an embedding batch lengthens the worst upload wait | Document Upload | Accepted |
+| [TD-42](#td-42--the-content-security-policy-cannot-carry-frame-ancestors-or-reporting) | The content security policy cannot carry frame-ancestors or reporting | Frontend | Open |
+| [TD-43](#td-43--the-connection-pool-size-is-a-starting-point-and-not-a-measurement) | The connection pool size is a starting point and not a measurement | Storage | Open |
+| [TD-44](#td-44--releasing-the-retrieval-connection-leans-on-how-the-qa-controller-calls-the-gateway) | Releasing the retrieval connection leans on how the QA Controller calls the Gateway | Backend API | Accepted |
+| [TD-45](#td-45--the-browser-timeout-releases-the-caller-without-aborting-the-request) | The browser timeout releases the caller without aborting the request | Frontend | Accepted |
+| [TD-46](#td-46--several-api-test-modules-no-longer-run-the-application-lifespan) | Several API test modules no longer run the application lifespan | Testing | Accepted |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -676,6 +685,51 @@ quietly.
 
 scrypt's cost remains the floor underneath all of it: the same parameter
 that protects a stolen password table also prices an online guess.
+
+**Mitigation.** *7 December 2026, ON-73:* the per-address limit above was
+itself the attack. A tight limit on an address means ten wrong guesses
+from anybody at all keep that address's owner out for fifteen minutes, and
+the HR administrator's address is the one an attacker can guess — so a
+stranger could keep HR out of their own system with ten requests a quarter
+of an hour, from one machine.
+
+There are now three counters on each request and only one is tight: the
+**pair** (one client guessing at one address, ten failures), and ceilings
+ten times as loose on the **client** and on the **address** (a hundred
+each, same window). Which counter is tight is decided by who a lockout
+hurts: spending a pair's allowance refuses one machine at one address and
+nobody else, while spending an aggregate's refuses people who did nothing.
+A success clears the pair and the address ceiling and deliberately leaves
+the client's standing.
+
+The first attempt at this is worth recording, because it looked right and
+was not. It deleted the pair counter, reasoning that a pair's failures can
+never outnumber its client's — true only of counters nobody resets. A
+success cleared the client's count, every employee has an account, and the
+attacker picks when to succeed: nine wrong guesses at HR's address, one
+real login to their own account to hand the counter back, eleven times
+round, and the full hundred failures land on HR's address from a single
+machine. The attack had become ten times more expensive rather than
+impossible, and the shipped comment asserted it was impossible. The pair
+counter is what caps one client's contribution to the address ceiling, and
+it can only do that because clearing it needs a successful login at that
+address — the password the attacker does not have.
+
+Two limits remain, both now written out at `_client_key` in
+`backend/app/api/auth.py` rather than only here. A client is identified by
+the connection's peer address, so **behind a reverse proxy every client
+collapses into one counter** and the headline defect returns with no
+symptom until someone is locked out; closing that needs a trusted-hop
+setting, which is a deployment decision. And `AttemptLimiter` is in
+process with least-recently-used eviction at 4096 keys, so the cap on one
+client's contribution is best-effort: a restart, a second worker, or
+enough distinct keys forgets it. Cycling the table from one client would
+take roughly twenty windows — about five hours — at the shipped numbers.
+
+*Also closed by ON-73:* an oversized password used to be refused in about
+0.1 ms when the address had no account and about 120 ms when it did, so
+the timing said which of our employees have accounts. Both paths now cost
+the same work.
 
 ---
 
@@ -1328,3 +1382,278 @@ for the code freeze — and its output is committed under `docs/alpha/`
 so the run that was actually made is on the record rather than
 remembered. A cheaper half-step would be a nightly job on Jared's
 machine; that is a scheduling problem, not a code one.
+
+---
+
+### TD-38 — The 90-day chat retention is stated but not enforced
+
+**Taken:** 7 December 2026, in ON-76 · **Status:** Open · **Ticket:** ON-76
+
+**What.** The Chat Page tells employees their questions are saved for HR to
+review and kept for 90 days. Nothing keeps that promise. There is no
+retention job, no scheduled purge and no deletion anywhere: a search over
+`backend/app` and `backend/alembic` for retention, purge or a day-based
+delta finds nothing. Chat logs are kept until somebody removes them by
+hand.
+
+**Why.** The review found the page said nothing at all about storage, which
+was the worse problem — people ask an HR assistant things they would not ask
+a colleague, and every question is stored against their name. Saying so was
+a one-line change. Jared chose 90 days on 7 December 2026 when asked.
+Building the enforcement is a scheduled job, which this project has no home
+for yet, and inventing one inside a wording ticket would have been scope
+nobody asked for.
+
+**Impact.** A reader can reasonably infer that questions stop being kept
+after 90 days, and they do not. If anyone checks the database against the
+notice, the notice is wrong. The exposure grows with use rather than
+staying flat, because nothing ever removes a row.
+
+**Mitigation.** The notice says only "kept for 90 days" and never claims
+deletion happens, which is the difference between an incomplete statement
+and a false one. A test fails if deletion wording ever appears in that
+constant, so the claim cannot be quietly strengthened to match an
+enforcement that still does not exist. Closing it properly needs a periodic
+job and a decision about whether an escalated question is deleted with its
+chat log or kept as HR's record.
+
+---
+
+### TD-39 — The refusal backstop is matched on wording
+
+**Taken:** 7 December 2026, in ON-72 · **Status:** Accepted · **Ticket:** ON-72
+
+**What.** The Gateway asks the model for an empty answer when the retrieved
+sections do not cover the question, and `check_output` turns an empty answer
+into the HR fallback. Behind that is a backstop for a model that explains
+instead, and the backstop reads English: it matches an answer whose whole
+text is a refusal about the excerpt set.
+
+**Why.** ON-72's acceptance criteria require a non-empty "the sections do
+not cover this" reply carrying a real citation to become a fallback, so the
+instruction change alone does not satisfy them. Nothing in the JSON the
+model returns distinguishes a refusal from an answer, and adding a field to
+say so would be inventing a field the Interface Contracts do not define.
+
+**Impact.** Incomplete in both directions, and the directions are not
+symmetric. A refusal phrased in wording the pattern does not list — "I could
+not find this in the sections", or one that trails into a semicolon clause —
+reaches the employee as an answer with no Send to HR button, which is the
+ON-72 defect in a narrower set of wordings. The seven known let-through
+phrasings are listed and tested so the gap is visible rather than implied.
+
+The other direction is the one that was expensive. A first version matched
+on `policy`, `handbook`, `documents` and `information` and destroyed correct
+answers: "The policy does not provide overtime pay for exempt employees", a
+true one-sentence answer cited to 3.4 OVERTIME, came back as the HR fallback
+with the citation discarded, logged as normal operation. Four more of that
+shape did the same.
+
+**Mitigation.** The subject is now restricted to the excerpt set itself —
+`section`, `sections`, `excerpt`, `excerpts` — because a refusal talks about
+the extracts the model was handed while a real answer talks about the policy.
+The seven destroyed answers are regression tests asserted end to end through
+`LLMGateway.answer`. Erring toward letting a refusal through is deliberate:
+a missed refusal needs the model to disobey an explicit instruction, while a
+false positive destroys answers the handbook really gives, every time. The
+durable fix is ON-24 measuring what `qwen3:8b` actually writes, and widening
+the pattern from that evidence rather than from guesses.
+
+---
+
+### TD-40 — A duplicate upload is caught by name and size rather than content
+
+**Taken:** 7 December 2026, in ON-74 · **Status:** Open · **Ticket:** ON-74
+
+**What.** Uploading a document whose filename and byte size both match an
+existing one is refused. The same bytes under a different name are stored
+twice, and the check is a read followed by a write inside the request with
+no unique constraint behind it.
+
+**Why.** Comparing content needs a digest recorded at upload time, which is
+a column, which is a migration and a schema decision. The filename-and-size
+pair closes the case the review actually found — HR uploading the same file
+again — without one.
+
+**Impact.** A renamed copy still has its sections competing with the
+original's for the top five, which is the defect this ticket is about: the
+answers get worse the more carefully HR tries. And two administrators
+uploading the same document at the same instant can both receive 201,
+because nothing in the database enforces what the request checked.
+
+**Mitigation.** The boundary is pinned by a test that asserts the same bytes
+under a different name are *not* caught, so the limit is written down as
+behaviour rather than left to be discovered. Sequential uploads, which is
+the real case, are refused. Closing it properly means a content digest
+column plus a unique constraint, so the race maps to the same refusal
+instead of being checked in application code.
+
+---
+
+### TD-41 — Retrying an embedding batch lengthens the worst upload wait
+
+**Taken:** 7 December 2026, in ON-74 · **Status:** Accepted · **Ticket:** ON-74
+
+**What.** A failed embedding batch is retried twice after short pauses, so a
+provider outage can hold an upload request open for about 31.5 seconds — three
+attempts at the ten-second embedding timeout plus about 1.5 seconds of waiting
+— where it used to fail after about ten.
+
+**Why.** The review's finding was that one transient error discarded a whole
+upload and HR re-uploaded a document that was fine. Retrying is the fix, and
+retrying inside the request is the only option while uploads are synchronous.
+
+**Impact.** During an outage an HR administrator waits up to about half a
+minute to be told the upload failed. The common permanent failures — a bad
+key, an exhausted account — still fail on the first answer, because those
+are recognised and not retried.
+
+**Mitigation.** The retry is scoped to the upload path: a first version put
+it in the shared embedding client, where it also ran for `embed_question` and
+added its backoff to the ask path, which the Gateway gives 20 seconds in
+total. A test now asserts a failing `embed_question` is attempted exactly
+once. If the upload wait itself becomes a problem, the attempts should be
+capped by a time budget rather than a count, or the embedding timeout
+lowered — both are settings changes rather than redesigns.
+
+---
+
+### TD-42 — The content security policy cannot carry frame-ancestors or reporting
+
+**Taken:** 7 December 2026, in ON-79 · **Status:** Open · **Ticket:** ON-79
+
+**What.** The policy ships as a `meta` tag in the built page. Browsers ignore
+`frame-ancestors` and `report-to` in a meta tag, so the deployed page has no
+clickjacking protection and reports nothing when a directive blocks
+something.
+
+**Why.** A meta tag is the only mechanism available from inside the bundle.
+The alternative is a response header, which needs whatever host serves
+`dist/` to set it — and this project has no deployment yet, so there is no
+host to configure. ON-79 asked for a policy served with the production
+build, and that is what a meta tag gives.
+
+**Impact.** The page can be framed by another site, and a violation in
+production would be visible only in the affected person's own browser
+console. Everything else in the policy — script, style, connect, image,
+font, base URI, form action and object sources — is enforced normally.
+
+**Mitigation.** Both limits are written in the comment above the tag in
+`frontend/index.html`, so whoever first deploys the built output sees them
+before they need them. Closing it is two directives in a response header at
+the edge; no change inside the bundle can do it.
+
+---
+
+### TD-43 — The connection pool size is a starting point and not a measurement
+
+**Taken:** 7 December 2026, in ON-77 · **Status:** Open · **Ticket:** ON-77
+
+**What.** The pool is now set explicitly rather than left at the library
+default, at ten connections with five more on demand. Those numbers were
+chosen, not measured.
+
+**Why.** ON-77's criterion was that the size be set deliberately rather than
+inherited, and the reason was a review worry that slow questions could
+starve logins. Choosing a number required for that criterion is cheap;
+establishing the right number needs a load test against the real stack —
+Postgres, ChromaDB, the embedding API and a local model — which this ticket
+had no way to run.
+
+**Impact.** Small, and worth stating precisely so it is not mistaken for a
+performance improvement. The values happen to match what SQLAlchemy would
+have done anyway, so throughput is unchanged. What the change buys is that
+the numbers are now visible and adjustable instead of implicit.
+
+**Mitigation.** Both the setting's comment and the commit message say it is a
+starting point and that nothing was load tested, so nobody reads it as a
+tuned figure. The review's "fifteen slow questions could block logins" is
+deliberately not repeated anywhere as fact, because it was never measured.
+A real number needs a load test, which belongs with ON-24's evaluation work
+where the real providers are already in play.
+
+---
+
+### TD-44 — Releasing the retrieval connection leans on how the QA Controller calls the Gateway
+
+**Taken:** 7 December 2026, in ON-77 · **Status:** Accepted · **Ticket:** ON-77
+
+**What.** A question no longer holds a pooled database connection while the
+model thinks. The way it is done is that the endpoint injects a Gateway
+wrapper which hands the connection back before calling through, rather than
+splitting the QA Controller into a retrieval phase and a generation phase.
+
+**Why.** The clean split is a change to `QAController.ask`, which was
+another agent's file during this epic and is a larger change than the
+finding needed. The wrapper achieves the behaviour the criterion asks for
+without touching the Controller.
+
+**Impact.** The fix is correct but coupled to two things about the Controller
+that are true today and written down nowhere as a contract: that it calls
+the Gateway exactly once per question, and that it does no database work
+after that call. A future change to either would reintroduce the held
+connection, and the coupling is not visible from the Controller's side.
+
+**Mitigation.** A test asserts directly that no connection is held while the
+model is working, and it fails whatever the cause — so the regression is
+caught by measurement rather than by anyone remembering this note. The
+coupling is stated in the wrapper's docstring and at the call site. The
+durable fix is to split retrieval from generation in the Controller, which
+is worth doing when something else needs that file.
+
+---
+
+### TD-45 — The browser timeout releases the caller without aborting the request
+
+**Taken:** 7 December 2026, in ON-75 · **Status:** Accepted · **Ticket:** ON-75
+
+**What.** The API client bounds a request at 30 seconds and fails the turn
+retryably. It does not abort the underlying request: the browser finishes it
+and the result is discarded.
+
+**Why.** Releasing the caller is what the finding was about — an employee
+sitting in front of a page that waits for ever on a server that stopped
+answering. Threading an abort signal through means widening the tests that
+currently assert a particular object is passed, so it is about ten lines
+across the client and its tests rather than a one-line change.
+
+**Impact.** A timed-out request holds a connection until the browser gives
+up on its own. One per timed-out question, so negligible in practice, but it
+is not cleanup anybody should assume happened.
+
+**Mitigation.** The bound covers the whole exchange including reading the
+body, which a first version did not — it raced only the fetch promise, which
+settles when the headers arrive, leaving a server that stalls mid-body
+unbounded. The 30 seconds is deliberately longer than the Gateway's 20 so a
+slow but valid answer is never cut off, with the reason written beside the
+constant and pinned by a test on the literal so it cannot be tidied down to
+match.
+
+---
+
+### TD-46 — Several API test modules no longer run the application lifespan
+
+**Taken:** 7 December 2026, in ON-73 and ON-77 · **Status:** Accepted · **Ticket:** ON-77
+
+**What.** `tests/test_chat_api.py` and `tests/test_login_api.py` construct
+their test client without entering it, so the application's startup and
+shutdown hooks do not run for those modules.
+
+**Why.** The lifespan opens a TCP connection to the Vector Database to
+report whether the stores are reachable. When the databases are down that
+connect is not refused — it sits unanswered — so every test in those modules
+appeared to hang in fixture setup rather than failing. Skipping the lifespan
+made them testable without a database, which is what the rest of the unit
+suite already assumes; the shared client fixture in `conftest.py` does the
+same thing for the same reason.
+
+**Impact.** A future change that breaks startup will not be caught by these
+modules. Nothing is lost today, because neither ever asserted anything about
+startup, and `tests/test_connections.py` covers reaching the stores.
+
+**Mitigation.** The reason is written into each fixture's docstring so the
+next reader does not restore the context manager and wonder why the suite
+stopped finishing. The real fix is upstream of the tests: a bounded startup
+check or a connect timeout on the store probe, so an unreachable database
+fails fast instead of hanging. That is worth doing — a production start
+against a missing ChromaDB has the same shape — and it needs its own ticket.
