@@ -7,14 +7,38 @@
  * "signed in but not allowed" is a refusal and stays put and says so.
  */
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { EMPLOYEE_TOKEN, HR_TOKEN, renderApp } from '../test/renderApp'
+import { EMPTY_TITLE } from './InboxPage'
 
 /** The rail is the shell: if it is there, the page rendered inside it. */
 function shellIsShowing(): boolean {
   return screen.queryByRole('navigation', { name: 'Navigation' }) !== null
 }
+
+const realFetch = globalThis.fetch
+
+beforeEach(() => {
+  // The HR Inbox reads `GET /api/escalations` as soon as it mounts, and
+  // these tests are about routing rather than about that request. Without
+  // a stub the suite would make a real one, to a server that is not
+  // running, and every route test would wait for it to fail.
+  globalThis.fetch = vi.fn(
+    async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => [],
+      }) as unknown as Response,
+  ) as unknown as typeof fetch
+})
+
+afterEach(() => {
+  globalThis.fetch = realFetch
+  vi.restoreAllMocks()
+})
 
 describe('signed out', () => {
   it.each(['/chat', '/documents', '/inbox', '/'])(
@@ -114,18 +138,17 @@ describe('as an HR administrator', () => {
   })
 })
 
-describe('pages that do not exist yet', () => {
-  it('say which ticket builds them', () => {
-    // More use to a teammate than "coming soon", and it is why every route
-    // the epic names is routed from the start rather than added one at a
-    // time as the pages land.
-    //
-    // The HR Inbox, since ON-48 built the chat page. When ON-21 lands
-    // there will be no route left without a page and this test goes with
-    // it - which is the right ending for it.
+describe('the HR Inbox', () => {
+  it('is a page now, not a promise of one', async () => {
+    // This test used to assert the opposite: that `/inbox` showed
+    // "built in ON-21", which was the last route the epic named with no
+    // page behind it. ON-21 built it, so the assertion is turned round -
+    // a route that renders the placeholder again is a page that was
+    // unmounted by accident.
     renderApp({ path: '/inbox', token: HR_TOKEN })
 
-    expect(screen.getByText(/built in ON-21/)).toBeInTheDocument()
+    expect(await screen.findByText(EMPTY_TITLE)).toBeInTheDocument()
+    expect(screen.queryByText(/built in ON-/)).toBeNull()
   })
 })
 

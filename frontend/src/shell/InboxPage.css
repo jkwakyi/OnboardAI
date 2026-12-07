@@ -1,0 +1,85 @@
+/*
+ * The HR Inbox Page (ON-21).
+ *
+ * Tokens only - every value here is a variable from ON-63. A page that
+ * names its own colours or spacings is a page the theme cannot reach, and
+ * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
+ *
+ * The `.escalation` rules style one escalation card. They live here rather
+ * than in the component library because the card is this page's (and
+ * ON-66's, which imports it), not a shared component - and this is the
+ * stylesheet that ships with it.
+ */
+
+.inbox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* One escalation's contents, inside its own card. */
+.escalation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.escalation__question {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-height-body);
+  /* A question is typed by a person and can run on without a space. */
+  overflow-wrap: anywhere;
+}
+
+/* How long it has been waiting, under the question. */
+.escalation__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.escalation__reply {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-2);
+}
+
+/* The same treatment as a card's section label, from the same tokens. */
+.escalation__reply-label {
+  margin: 0;
+  color: var(--label-color);
+  font-size: var(--label-size);
+  font-weight: var(--label-weight);
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+}
+
+.escalation__reply-text {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+  /* HR's own line breaks are part of what they wrote. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The Resolve button sits at the end of the card rather than stretching
+ * across it: a flex column makes every child full width, and a full-width
+ * button reads as the card's own footer instead of as the action on the
+ * reply above it.
+ */
+.escalation__resolve {
+  align-self: flex-end;
+}

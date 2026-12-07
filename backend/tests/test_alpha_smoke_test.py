@@ -11,6 +11,7 @@ separately from the suite. What is tested is the machinery around it.
 """
 
 import importlib.util
+import re
 import sys
 
 import pytest
@@ -184,25 +185,59 @@ def test_the_token_reader_finds_the_role():
 # --- what it says is missing ---------------------------------------------
 
 
-def test_the_absent_endpoints_are_the_ones_that_are_absent():
-    """This list is the honest half of the report. If somebody builds
-    ON-16 and leaves it here, the run starts asserting that a working
-    endpoint is missing and fails - which is the right way round.
+def _routed() -> set[tuple[str, str]]:
+    """Every (method, path) the app routes, with path parameters anonymous.
+
+    `/escalations/{id}` and `/escalations/{escalation_id}` are the same
+    endpoint to everything except a string comparison, and that was not
+    academic: this test listed `PATCH /api/escalations/{escalation_id}`
+    as absent while ON-21 routed it as `{id}`, so the half of the
+    tripwire covering PATCH could never have fired. Comparing the
+    template with its parameter names removed is what makes the check
+    about the endpoint rather than about the author's choice of word.
     """
     from app.api.router import api_router
 
-    routed = {(method, route.path) for route in api_router.routes for method in route.methods}
+    return {
+        (method, re.sub(r"\{[^}]*\}", "{}", route.path))
+        for route in api_router.routes
+        for method in route.methods
+    }
+
+
+def test_the_absent_endpoints_are_the_ones_that_are_absent():
+    """This list is the honest half of the report. If somebody builds
+    ON-16 or ON-19 and leaves it here, the run starts asserting that a
+    working endpoint is missing and fails - which is the right way round.
+
+    ON-21's `GET /api/escalations` and `PATCH /api/escalations/{id}` were
+    on this list and are not any more: they are built, and section 8 of
+    the script no longer claims otherwise.
+    """
+    routed = _routed()
 
     for method, path in (
         ("GET", "/api/documents"),
-        ("DELETE", "/api/documents/{document_id}"),
+        ("DELETE", "/api/documents/{}"),
         ("POST", "/api/chat/feedback"),
-        ("GET", "/api/escalations"),
-        ("PATCH", "/api/escalations/{escalation_id}"),
     ):
         assert (method, path) not in routed, (
             f"{method} {path} now exists - update section 8 of the smoke test"
         )
+
+
+def test_the_escalation_endpoints_the_inbox_needs_are_routed():
+    """The other half of the same tripwire.
+
+    Section 8 stopped calling these absent because ON-21 built them. If
+    either one is removed or moved, the script's section 8 is wrong in
+    the other direction - it would stop checking an endpoint that is
+    missing again - and this is what says so.
+    """
+    routed = _routed()
+
+    assert ("GET", "/api/escalations") in routed
+    assert ("PATCH", "/api/escalations/{}") in routed
 
 
 @pytest.mark.parametrize(

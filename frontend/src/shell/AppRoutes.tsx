@@ -18,6 +18,7 @@ import type { ReactNode } from 'react'
 import AppShell from './AppShell'
 import ChatPage from './ChatPage'
 import DocumentsPage from './DocumentsPage'
+import InboxPage from './InboxPage'
 import LoginPage from './LoginPage'
 import NotAvailableYet from './NotAvailableYet'
 import NotFound from './NotFound'
@@ -31,10 +32,16 @@ import { DEFAULT_PATH, LOGIN_PATH, ROUTES } from './navigation'
  * that builds it. Keyed off the same `ROUTES` table rather than listed
  * separately, so a page cannot be built and left unreachable, or routed
  * at a path the rail does not show.
+ *
+ * Since ON-21 that is every route the epic names, so `NotAvailableYet`
+ * is now reached by nothing. It stays as the fallback rather than being
+ * deleted: a route added to `navigation.ts` without a page is then a
+ * page that says which ticket builds it, which is what it was for.
  */
 const PAGES: Record<string, ReactNode> = {
   '/chat': <ChatPage />,
   '/documents': <DocumentsPage />,
+  '/inbox': <InboxPage />,
 }
 
 export default function AppRoutes() {
