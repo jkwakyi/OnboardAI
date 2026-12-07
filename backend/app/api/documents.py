@@ -42,7 +42,8 @@ from app.services.documents import (
     index_document,
     save_upload,
 )
-from app.services.embedding import embed_document_sections, forget_document
+from app.services.embedding import embed_document_sections, forget_document, get_provider
+from app.services.embedding.hosted import retrying_for_upload
 
 logger = logging.getLogger(__name__)
 
@@ -174,8 +175,22 @@ def upload_document(
     # Discarded on failure for the same reason as U3, and it is the same
     # reason twice: an HR administrator told the upload worked, holding a
     # document the assistant will never cite, has no way to find that out.
+    #
+    # The provider is chosen here, rather than left to default, only so
+    # that this one call site can ask for the retrying version (ON-74): a
+    # hiccup from the Embedding API part way through a long handbook then
+    # costs a short pause rather than the whole upload, for as long as it
+    # clears within the attempts the client allows a batch. An outage
+    # that outlasts them still discards the upload, below.
+    #
+    # Asked for here and nowhere else because the same client embeds an
+    # employee's question (step 2), and the LLM Gateway gives that flow
+    # 20 seconds in total - a retry there would only make an employee
+    # wait longer for the same HR fallback.
     try:
-        embedded = embed_document_sections(sections)
+        embedded = embed_document_sections(
+            sections, provider=retrying_for_upload(get_provider(settings))
+        )
     except Exception:
         _discard(session, document, stored.path)
         logger.exception("could not embed %s; the upload was discarded", stored.filename)

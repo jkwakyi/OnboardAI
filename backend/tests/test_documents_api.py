@@ -8,18 +8,23 @@ exist or neither does.
 """
 
 import io
+import json
+import urllib.error
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
+from app.api import documents as documents_api
 from app.api.auth_check import BEARER
 from app.config import REPO_ROOT, get_settings
 from app.db.models import Document, Section, User
 from app.db.session import get_session
 from app.main import create_app
 from app.services.auth import ensure_account, issue_token
+from app.services.embedding.hosted import RETRY_PAUSES_SECONDS, HostedEmbeddingClient
 
 DOCUMENTS = "/api/documents"
 
@@ -537,3 +542,96 @@ def test_the_same_bytes_under_a_different_name_are_not_caught(api, accounts, db_
 
     assert renamed.status_code == 201
     assert len(db_session.scalars(select(Document)).all()) == 2
+
+
+# --- a hiccup from the Embedding API (ON-74) ---------------------------
+#
+# The retry itself is tested in `test_embedding_hosted.py` against an
+# injected transport. What is tested here is the wiring: that this
+# endpoint is the caller that asks for the retrying client, because the
+# first round of ON-74 put the retry inside the shared client instead and
+# slowed an employee's question down with it.
+
+
+class OneHiccupThenFine:
+    """A transport that refuses the first batch with a 503, then works."""
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self.calls = 0
+
+    def __call__(self, request, timeout):
+        self.calls += 1
+        if self.calls == 1:
+            return self._hiccup(request)
+        count = len(json.loads(request.data)["input"])
+        data = [{"index": index, "embedding": [0.1] * self.width} for index in range(count)]
+        return json.dumps({"data": data}).encode("utf-8")
+
+    @staticmethod
+    def _hiccup(request):
+        raise urllib.error.HTTPError(
+            request.full_url, 503, "refused", {}, io.BytesIO(b"upstream hiccup")
+        )
+
+
+def test_a_hiccup_from_the_embedding_api_does_not_cost_the_upload(
+    api, accounts, db_session, collection, monkeypatch
+):
+    """The 503 is survived and the document is stored, sections and all."""
+    settings = get_settings().model_copy(
+        update={"embedding_api_key": SecretStr("sk-test-not-a-real-key")}
+    )
+    transport = OneHiccupThenFine(settings.embedding_dimensions)
+    pauses: list[float] = []
+    monkeypatch.setattr(
+        documents_api,
+        "get_provider",
+        lambda *_args, **_kwargs: HostedEmbeddingClient(
+            settings, send=transport, sleep=pauses.append
+        ),
+    )
+
+    response = upload(api, accounts, TXT_BYTES, name="handbook.txt", kind="text/plain")
+
+    assert response.status_code == 201
+    # It paused and sent the refused batch again rather than discarding
+    # the upload, and the sections that came back are in the Vector
+    # Database - the document is findable, not merely stored.
+    assert transport.calls >= 2
+    assert pauses == [RETRY_PAUSES_SECONDS[0]]
+    assert len(collection.rows) == len(db_session.scalars(select(Section)).all())
+
+
+def test_an_embedding_failure_that_outlasts_the_retries_still_discards_the_upload(
+    api, accounts, db_session, storage, collection, monkeypatch
+):
+    # The retry buys attempts, not a guarantee. When they are spent the
+    # upload is still refused and still leaves nothing behind, because an
+    # HR administrator told it worked would be holding a document the
+    # assistant can never cite.
+    settings = get_settings().model_copy(
+        update={"embedding_api_key": SecretStr("sk-test-not-a-real-key")}
+    )
+    pauses: list[float] = []
+
+    def always_down(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 503, "refused", {}, io.BytesIO(b"still down")
+        )
+
+    monkeypatch.setattr(
+        documents_api,
+        "get_provider",
+        lambda *_args, **_kwargs: HostedEmbeddingClient(
+            settings, send=always_down, sleep=pauses.append
+        ),
+    )
+
+    response = upload(api, accounts, TXT_BYTES, name="handbook.txt", kind="text/plain")
+
+    assert response.status_code == 500
+    assert pauses == list(RETRY_PAUSES_SECONDS)
+    assert db_session.scalars(select(Document)).all() == []
+    assert list(storage.glob("*")) == []
+    assert collection.rows == {}
