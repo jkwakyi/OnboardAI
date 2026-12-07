@@ -2,9 +2,10 @@
 
 Runs the whole alpha path against a running stack, on a clean setup, and
 reports every check as a line you can read rather than a dot. The point
-is not to replace the unit tests - there are 1,272 of those - but to
-prove the modules work *together*, through HTTP, with the real embedding
-provider and the real local model, which no unit test does.
+is not to replace the unit tests - there are well over a thousand of
+those - but to prove the modules work *together*, through HTTP, with the
+real embedding provider and the real local model, which no unit test
+does.
 
     python scripts/alpha_smoke_test.py
 
@@ -19,11 +20,14 @@ want to re-measure.
 What it does not cover, and deliberately:
 
 * The pages. A browser walkthrough is a separate pass and a human one -
-  this checks the API the pages call.
-* `GET`/`DELETE /api/documents`, `POST /api/chat/feedback`,
-  `GET`/`PATCH /api/escalations`. They do not exist yet (ON-16, ON-19,
-  ON-21), and a smoke test that skipped them silently would read as a
-  pass for a system that is five endpoints short.
+  this checks the API the pages call. That includes the last piece of
+  the escalation flow: the employee reading HR's reply in the chat page
+  (E4) is ON-22's page, and the endpoint behind it is `GET
+  /api/escalations`, which section 6 exercises as both roles.
+* `GET`/`DELETE /api/documents` and `POST /api/chat/feedback`. They do
+  not exist yet (ON-16, ON-19), and a smoke test that skipped them
+  silently would read as a pass for a system that is three endpoints
+  short.
 """
 
 from __future__ import annotations
@@ -559,7 +563,7 @@ def model_failures() -> None:
 
 
 def escalation(employee_token: str, hr_token: str, chat_log_id: int | None) -> None:
-    section("6. The employee sends the question to HR (E1-E2, ON-20)")
+    section("6. The question goes to HR and comes back answered (E1-E3, ON-20, ON-21)")
 
     if chat_log_id is None:
         report.check("there is a fallback to escalate", False, "no chat log id from step 4")
@@ -609,6 +613,100 @@ def escalation(employee_token: str, hr_token: str, chat_log_id: int | None) -> N
         )
     else:
         report.check("a colleague's answer cannot be escalated", False, "could not set it up")
+
+    # --- E3, ON-21: HR reads the inbox and answers ------------------------
+    #
+    # These two endpoints were listed in section 8 as absent until ON-21
+    # built them. Dropping them from that list is only half the job: an
+    # endpoint nothing calls is an endpoint this run says nothing about.
+    escalation_id = body.get("id")
+    if not escalation_id:
+        report.check("there is an escalation for HR to answer", False, "the POST returned no id")
+        return
+
+    status, listed, took = call("GET", "/escalations", token=hr_token)
+    report.time("inbox", took)
+    rows = listed if isinstance(listed, list) else []
+    waiting = [row for row in rows if row.get("id") == escalation_id]
+    report.check(
+        "HR's inbox holds the question, as the employee asked it",
+        status == 200 and bool(waiting) and waiting[0].get("question") == UNANSWERABLE,
+        f"got {status}, {len(rows)} row(s)",
+    )
+    report.check(
+        "the inbox says who asked, which half the questions need",
+        bool(waiting) and bool((waiting[0].get("employee") or {}).get("full_name")),
+        str(waiting[0].get("employee") if waiting else "no such row"),
+    )
+    report.check(
+        "it is open, with no reply against it yet",
+        bool(waiting) and waiting[0].get("status") == "open" and waiting[0].get("hr_reply") is None,
+        str(waiting[0].get("status") if waiting else "no such row"),
+    )
+
+    status, _, _ = call(
+        "PATCH",
+        f"/escalations/{escalation_id}",
+        token=employee_token,
+        body={"hr_reply": "I will answer my own question."},
+    )
+    report.check(
+        "an employee cannot answer an escalation, their own included",
+        status == 403,
+        f"got {status}",
+    )
+
+    status, _, _ = call(
+        "PATCH", f"/escalations/{escalation_id}", token=hr_token, body={"hr_reply": "   "}
+    )
+    report.check(
+        "a reply of nothing but spaces is refused",
+        status == 422,
+        f"got {status} - an escalation resolved with nothing in it reads as unanswered",
+    )
+
+    reply = "Ulaanbaatar - though that one is not in the handbook. Ask your manager."
+    status, answered, took = call(
+        "PATCH", f"/escalations/{escalation_id}", token=hr_token, body={"hr_reply": reply}
+    )
+    report.time("reply", took)
+    report.check(
+        "HR's reply resolves the escalation in one act",
+        status == 200
+        and answered.get("status") == "resolved"
+        and answered.get("hr_reply") == reply
+        and answered.get("resolved_at") is not None,
+        f"got {status}, status={answered.get('status')}",
+    )
+
+    status, _, _ = call(
+        "PATCH",
+        f"/escalations/{escalation_id}",
+        token=hr_token,
+        body={"hr_reply": "On second thought."},
+    )
+    report.check(
+        "a reply the employee may already have read is not overwritten",
+        status == 409,
+        f"got {status}",
+    )
+
+    # The data half of E4. The page is ON-22 and is not checked here (see
+    # the module docstring); this is the same GET, read as the employee.
+    status, theirs_listed, _ = call("GET", "/escalations", token=employee_token)
+    mine = theirs_listed if isinstance(theirs_listed, list) else []
+    report.check(
+        "the employee can read HR's reply to their own question",
+        status == 200
+        and any(row.get("id") == escalation_id and row.get("hr_reply") == reply for row in mine),
+        f"got {status}, {len(mine)} row(s)",
+    )
+    askers = {(row.get("employee") or {}).get("id") for row in mine}
+    report.check(
+        "and nothing else: every row in an employee's list is their own",
+        len(askers) == 1,
+        f"{len(askers)} different employees in one employee's list",
+    )
 
 
 # --- 7. secrets ---------------------------------------------------------
@@ -672,14 +770,25 @@ def secrets_stay_out_of_the_repository() -> None:
 
 
 def not_built_yet(hr_token: str, employee_token: str) -> None:
+    """The endpoints that are still missing, asserted as missing.
+
+    Three of the nine, not five: ON-21 built `GET /api/escalations` and
+    `PATCH /api/escalations/{id}`, so this section stopped claiming they
+    answer 404 - it would now fail against a working system, which is
+    exactly the drift the list exists to catch.
+
+    What is still absent from the escalation flow is ON-22's chat-page
+    view of HR's reply (E4). That is a page, not an endpoint, so there is
+    nothing here to call for it: it reads the same `GET /api/escalations`
+    that section 6 exercises as both roles. The line printed below says
+    so rather than leaving the omission to be inferred from a list.
+    """
     section("8. The endpoints the alpha does not have")
 
     for method, path, token, ticket in (
         ("GET", "/documents", hr_token, "ON-16"),
         ("DELETE", "/documents/1", hr_token, "ON-16"),
         ("POST", "/chat/feedback", employee_token, "ON-19"),
-        ("GET", "/escalations", hr_token, "ON-21"),
-        ("PATCH", "/escalations/1", hr_token, "ON-21"),
     ):
         status, _, _ = call(method, path, token=token, body={} if method != "GET" else None)
         report.check(
@@ -687,6 +796,13 @@ def not_built_yet(hr_token: str, employee_token: str) -> None:
             status in (404, 405),
             f"got {status}",
         )
+
+    print(
+        "  not checked here: the employee's view of HR's reply in the chat page\n"
+        "  (E4, ON-22) is a page, not an endpoint. Its endpoint exists and is\n"
+        "  checked in section 6.",
+        flush=True,
+    )
 
 
 # --- the run ------------------------------------------------------------
