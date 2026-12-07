@@ -16,6 +16,8 @@ import pytest
 
 from app.config import Settings
 from app.services.embedding.hosted import (
+    ATTEMPTS,
+    RETRY_PAUSES_SECONDS,
     HostedEmbeddingClient,
     batched,
     read_embeddings,
@@ -82,8 +84,27 @@ def http_error(code: int, body: str) -> urllib.error.HTTPError:
     )
 
 
-def client_with(transport, **overrides) -> HostedEmbeddingClient:
-    return HostedEmbeddingClient(settings_for(**overrides), send=transport)
+class Pauses:
+    """The injected sleep, which records instead of waiting.
+
+    The retry loop runs inside the upload request an HR administrator is
+    waiting on, so the pauses are real seconds in production. A test that
+    actually slept them would add 1.5 seconds per exhausted-retry case and
+    would be timing-dependent for nothing: what matters is how long it
+    asked to wait, which is exactly what this records.
+    """
+
+    def __init__(self) -> None:
+        self.seconds: list[float] = []
+
+    def __call__(self, seconds: float) -> None:
+        self.seconds.append(seconds)
+
+
+def client_with(transport, pauses=None, **overrides) -> HostedEmbeddingClient:
+    return HostedEmbeddingClient(
+        settings_for(**overrides), send=transport, sleep=pauses or Pauses()
+    )
 
 
 # --- the request -------------------------------------------------------
@@ -168,8 +189,10 @@ def test_a_batched_answer_comes_back_in_the_original_order():
 
 def test_one_failed_batch_fails_the_whole_call():
     # Rather than returning the batches that worked, which would be a
-    # short list silently matched against the wrong sections.
-    sent = Recorder(replies=[payload([[1.0, 1.0, 1.0]]), http_error(500, "boom")])
+    # short list silently matched against the wrong sections. The second
+    # batch fails every attempt it is given, so the retries are spent
+    # rather than skipped.
+    sent = Recorder(replies=[payload([[1.0, 1.0, 1.0]]), *[http_error(500, "boom")] * ATTEMPTS])
     client = client_with(sent, embedding_batch_size=1)
 
     with pytest.raises(EmbeddingError):
@@ -321,7 +344,9 @@ def test_the_key_never_appears_in_an_error():
 
 
 def test_an_unreachable_provider_is_reported_as_unreachable():
-    sent = Recorder(replies=[urllib.error.URLError("no route to host")])
+    # Every attempt, because an outage that outlasts the retries is still
+    # an outage and must still be named as one.
+    sent = Recorder(replies=[urllib.error.URLError("no route to host")] * ATTEMPTS)
     client = client_with(sent)
 
     with pytest.raises(EmbeddingError, match="could not reach"):
@@ -329,11 +354,170 @@ def test_an_unreachable_provider_is_reported_as_unreachable():
 
 
 def test_a_timeout_names_the_limit_it_passed():
-    sent = Recorder(replies=[TimeoutError()])
+    sent = Recorder(replies=[TimeoutError()] * ATTEMPTS)
     client = client_with(sent)
 
     with pytest.raises(EmbeddingError, match="within 9.5 seconds"):
         client.embed(["hello"])
+
+
+# --- a hiccup does not cost the upload (ON-74) -------------------------
+#
+# Before this, one 500 from the provider threw away a document that was
+# fine and sent an HR administrator back to the Admin Upload Page to do
+# the whole upload again. These are the tests for the split: what is
+# worth sending again, what is not, and the fact that a retried batch
+# still produces a complete set of vectors rather than a short one.
+
+
+def test_a_transient_failure_still_produces_a_complete_upload():
+    # The whole point of the retry. Three sections, the middle batch
+    # fails once, and the caller must still get three vectors in the
+    # order it asked for them - a short or reordered list is what
+    # attaches a vector to the wrong section.
+    pauses = Pauses()
+    sent = Recorder(
+        replies=[
+            payload([[1.0, 1.0, 1.0]]),
+            http_error(503, "upstream hiccup"),
+            payload([[2.0, 2.0, 2.0]]),
+            payload([[3.0, 3.0, 3.0]]),
+        ]
+    )
+
+    vectors = client_with(sent, pauses, embedding_batch_size=1).embed(["a", "b", "c"])
+
+    assert vectors == [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0]]
+    assert len(sent.requests) == 4
+    assert pauses.seconds == [RETRY_PAUSES_SECONDS[0]]
+
+
+def test_a_failed_batch_is_retried_twice_before_the_upload_is_abandoned():
+    pauses = Pauses()
+    sent = Recorder(replies=[http_error(503, "still down")] * ATTEMPTS)
+    client = client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    assert len(sent.requests) == ATTEMPTS == 3
+    assert pauses.seconds == list(RETRY_PAUSES_SECONDS)
+    # Which it was: a provider that broke three times running is a
+    # different thing to look at from a key that will never work.
+    assert f"{ATTEMPTS} times" in str(refused.value)
+
+
+def test_the_retried_batch_is_the_same_request():
+    # A retry that sent different texts would embed the wrong sections.
+    sent = Recorder(replies=[http_error(500, "boom"), payload([[1.0, 1.0, 1.0]])])
+
+    client_with(sent).embed(["the one section"])
+
+    assert sent.bodies[0] == sent.bodies[1]
+    assert sent.bodies[1]["input"] == ["the one section"]
+
+
+def test_a_timeout_is_tried_again():
+    sent = Recorder(replies=[TimeoutError(), payload([[1.0, 1.0, 1.0]])])
+
+    assert client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+def test_an_unreachable_provider_is_tried_again():
+    sent = Recorder(replies=[urllib.error.URLError("connection reset"), payload([[1.0, 1.0, 1.0]])])
+
+    assert client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+def test_a_rate_limit_is_tried_again():
+    # A 429 that is a rate limit clears in a moment, which is the one
+    # thing a short pause is for.
+    sent = Recorder(
+        replies=[
+            http_error(429, '{"error": {"code": "rate_limit_exceeded"}}'),
+            payload([[1.0, 1.0, 1.0]]),
+        ]
+    )
+
+    assert client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (401, '{"error": "invalid_api_key"}'),
+        (403, '{"error": "forbidden"}'),
+        (400, '{"error": "input is too long"}'),
+        (404, '{"error": "no such model"}'),
+        # The real one on this project: the key is valid and the account
+        # is empty. Retrying spends two pauses to be told the same thing.
+        (429, '{"error": {"code": "credit_balance_exhausted"}}'),
+        (429, '{"error": {"code": "insufficient_quota"}}'),
+    ],
+)
+def test_a_permanent_failure_is_not_retried(code, body):
+    pauses = Pauses()
+    sent = Recorder(replies=[http_error(code, body)])
+    client = client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError):
+        client.embed(["hello"])
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+def test_an_empty_account_says_so_rather_than_blaming_the_rate_limit():
+    # The two 429s need different answers: one is "wait", the other is
+    # "add credit", and sending somebody to the wrong one of those costs
+    # an afternoon.
+    sent = Recorder(replies=[http_error(429, '{"error": {"code": "credit_balance_exhausted"}}')])
+    client = client_with(sent)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    message = str(refused.value)
+    assert "out of credit" in message
+    assert "will not help" in message
+
+
+def test_a_rate_limit_that_never_clears_says_it_was_the_rate_limit():
+    sent = Recorder(
+        replies=[http_error(429, '{"error": {"code": "rate_limit_exceeded"}}')] * ATTEMPTS
+    )
+    client = client_with(sent)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    message = str(refused.value)
+    assert "rate limit" in message
+    assert "out of credit" not in message
+
+
+def test_an_answer_that_makes_no_sense_is_not_retried():
+    # The request arrived and the provider answered; the answer being
+    # wrong is a provider behaving badly, not a hiccup, and sending the
+    # same batch again would only pay for the same bad answer twice.
+    pauses = Pauses()
+    sent = Recorder(replies=[payload([[1.0] * 768])])
+    client = client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError, match="768"):
+        client.embed(["hello"])
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+def test_the_retry_does_not_sleep_by_accident_in_the_real_client():
+    # The default sleep is the real one, so a test that forgot to inject
+    # `Pauses` would be slow rather than silently sleeping nothing - and
+    # the application gets a real pause, which is the point of it.
+    import time
+
+    assert HostedEmbeddingClient(settings_for())._sleep is time.sleep
 
 
 # --- redaction ---------------------------------------------------------

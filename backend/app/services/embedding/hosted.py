@@ -11,7 +11,7 @@ header, answered with a `data` array of `{"index": n, "embedding": [...]}`.
 seam as `scripts/check_embedding_api.py`, so the whole of this file is
 exercised by the test suite without a key and without network access.
 
-Three things here are load-bearing and each has a test of its own:
+Four things here are load-bearing and each has a test of its own:
 
 * **Answers are put back in `index` order.** A client that trusted the
   array order would attach vectors to the wrong sections, and the result
@@ -23,12 +23,18 @@ Three things here are load-bearing and each has a test of its own:
   catches a model change before anything has been written.
 * **The key is redacted from anything raised or logged.** Providers echo
   request bodies back inside error payloads.
+* **A batch that fails for a reason worth retrying is sent again** (ON-74).
+  Before that, one 503 part way through a handbook discarded the whole
+  upload and an HR administrator re-uploaded a document that was fine.
+  What is and is not worth retrying is decided in `_refusal` below, which
+  carries the reasoning.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -40,6 +46,36 @@ from app.services.embedding.provider import EmbeddingError, EmbeddingProvider
 logger = logging.getLogger(__name__)
 
 Transport = Callable[[urllib.request.Request, float], bytes]
+Sleep = Callable[[float], None]
+
+# A batch that failed for a reason worth retrying is sent again after each
+# of these pauses, so three attempts in all. Short on purpose: this runs
+# inside the upload request an HR administrator is sitting in front of,
+# and a long handbook is many batches, so a generous backoff on each of
+# them adds up to a page that looks hung. `ATTEMPTS` is derived rather
+# than written down twice, so the two cannot drift apart.
+RETRY_PAUSES_SECONDS: tuple[float, ...] = (0.5, 1.0)
+ATTEMPTS = len(RETRY_PAUSES_SECONDS) + 1
+
+# How an empty account announces itself. A 429 is the one status that can
+# mean either "slow down" or "there is no credit left", and only the body
+# says which - `insufficient_quota` is OpenAI's wording and
+# `credit_balance_exhausted` the shape other providers use.
+OUT_OF_CREDIT_MARKERS = (
+    "insufficient_quota",
+    "credit_balance",
+    "billing",
+    "exceeded your current quota",
+)
+
+
+class TransientEmbeddingError(EmbeddingError):
+    """A failure that may well not be there a second later.
+
+    An `EmbeddingError` subclass rather than a separate type, so a caller
+    that only knows about `EmbeddingError` - which is all of them outside
+    this file - still catches it if it ever escapes the retry loop.
+    """
 
 
 def redact(text: str, secret: str) -> str:
@@ -119,13 +155,21 @@ def read_embeddings(payload: Any, expected: int) -> list[list[float]]:
 class HostedEmbeddingClient(EmbeddingProvider):
     """Calls the configured Embedding API over HTTPS.
 
-    `send` is injected for the tests. Nothing in the application passes it,
-    and the real `urlopen` is used.
+    `send` and `sleep` are injected for the tests. Nothing in the
+    application passes either, so it gets the real `urlopen` and real
+    pauses; the tests get a recorder and a clock that never waits, which
+    is what keeps the retry tests fast and free of timing luck.
     """
 
-    def __init__(self, settings: Settings | None = None, send: Transport | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        send: Transport | None = None,
+        sleep: Sleep | None = None,
+    ) -> None:
         self._settings = settings or get_settings()
         self._send = send if send is not None else _send
+        self._sleep = sleep if sleep is not None else time.sleep
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -146,18 +190,57 @@ class HostedEmbeddingClient(EmbeddingProvider):
         self._check_widths(vectors)
         return vectors
 
-    # --- one request ----------------------------------------------------
+    # --- one batch, with another go if it is worth one -------------------
 
     def _embed_one_batch(self, texts: list[str], key: str) -> list[list[float]]:
+        """Send one batch, trying again when the failure was worth it.
+
+        The retry is here rather than around `embed` because a batch is
+        the unit that failed: starting the whole document again would
+        re-send - and re-pay for - every batch that already worked.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._attempt_one_batch(texts, key)
+            except TransientEmbeddingError as hiccup:
+                if attempt >= ATTEMPTS:
+                    # Flattened to a plain EmbeddingError: once the last
+                    # attempt is spent the caller's answer is the same
+                    # either way. The count stays in the message, because
+                    # "the provider broke three times running" and "the
+                    # key is wrong" send somebody to different places.
+                    raise EmbeddingError(
+                        f"{hiccup} Tried {ATTEMPTS} times, so the upload was abandoned."
+                    ) from None
+                pause = RETRY_PAUSES_SECONDS[attempt - 1]
+                logger.warning(
+                    "the Embedding API failed on attempt %d of %d (%s); trying again in %.1fs",
+                    attempt,
+                    ATTEMPTS,
+                    hiccup,
+                    pause,
+                )
+                self._sleep(pause)
+
+    def _attempt_one_batch(self, texts: list[str], key: str) -> list[list[float]]:
         request = self._build_request(texts, key)
         try:
             raw = self._send(request, self._settings.embedding_timeout_seconds)
         except urllib.error.HTTPError as exc:
-            raise EmbeddingError(self._describe(exc, key)) from None
+            # First: HTTPError is a URLError, so the order of these
+            # matters and a refusal must not be read as an outage.
+            raise self._refusal(exc, key) from None
         except urllib.error.URLError as exc:
-            raise EmbeddingError(f"could not reach the Embedding API: {exc.reason}") from None
+            # No answer at all, so nothing was spent and nothing about
+            # this request is wrong - a reset connection or a DNS blip is
+            # exactly what another go is for.
+            raise TransientEmbeddingError(
+                f"could not reach the Embedding API: {exc.reason}"
+            ) from None
         except TimeoutError:
-            raise EmbeddingError(
+            raise TransientEmbeddingError(
                 f"the Embedding API did not answer within "
                 f"{self._settings.embedding_timeout_seconds} seconds"
             ) from None
@@ -184,19 +267,33 @@ class HostedEmbeddingClient(EmbeddingProvider):
             },
         )
 
-    def _describe(self, exc: urllib.error.HTTPError, key: str) -> str:
-        """A refusal, in the provider's own words and without the key."""
-        try:
-            detail = exc.read().decode("utf-8", "replace").strip()
-        except Exception:  # pragma: no cover - a body that cannot be read twice
-            detail = ""
-        hints = {
-            401: " The key may be wrong or revoked.",
-            403: " The key may be wrong or revoked.",
-            429: " The account may be out of credit, or the rate limit was hit.",
-        }
-        message = f"the Embedding API answered {exc.code}.{hints.get(exc.code, '')} {detail}"
-        return redact(message.strip(), key)
+    def _refusal(self, exc: urllib.error.HTTPError, key: str) -> EmbeddingError:
+        """One HTTP refusal, in the provider's own words, minus the key.
+
+        Which kind it is - worth another go or not - is the whole of
+        ON-74's first finding, and the split is this:
+
+        * **5xx, and 408**, are the provider's own end, and say nothing
+          is wrong with this request. One more go costs a short pause and
+          may save the HR administrator a whole second upload.
+        * **429 is both.** A rate limit clears in a moment; an account
+          with no credit left never does, and this project has already
+          had the second one (ON-10). Only the body says which, so the
+          body decides it rather than the status code.
+        * **Every other 4xx is about this request** - the key, the URL,
+          the model, the input. Sending it again would spend both pauses
+          to be told the same thing while HR waits, so it fails now and
+          says what it was, because somebody has to go and change
+          something before any upload will work.
+        """
+        detail = _detail_of(exc)
+        message = redact(
+            f"the Embedding API answered {exc.code}.{_hint(exc.code, detail)} {detail}".strip(),
+            key,
+        )
+        if _worth_trying_again(exc.code, detail):
+            return TransientEmbeddingError(message)
+        return EmbeddingError(message)
 
     def _check_widths(self, vectors: list[list[float]]) -> None:
         expected = self._settings.embedding_dimensions
@@ -210,9 +307,57 @@ class HostedEmbeddingClient(EmbeddingProvider):
                 )
 
 
+def _detail_of(exc: urllib.error.HTTPError) -> str:
+    """The provider's own words for a refusal. Read once: it is a stream."""
+    try:
+        return exc.read().decode("utf-8", "replace").strip()
+    except Exception:  # pragma: no cover - a body that cannot be read twice
+        return ""
+
+
+def out_of_credit(detail: str) -> bool:
+    """Whether a 429 is an empty account rather than a rate limit.
+
+    The symptom of the first is every question returning the HR fallback
+    until somebody adds credit, so saying "the rate limit was hit" to an
+    HR administrator's log would send them looking at the wrong thing.
+    """
+    lowered = detail.lower()
+    return any(marker in lowered for marker in OUT_OF_CREDIT_MARKERS)
+
+
+def _worth_trying_again(code: int, detail: str) -> bool:
+    """See `HostedEmbeddingClient._refusal`, which explains the split."""
+    if code == 429:
+        return not out_of_credit(detail)
+    return code == 408 or 500 <= code <= 599
+
+
+def _hint(code: int, detail: str) -> str:
+    """The actionable half of a refusal, where there is one."""
+    if code in (401, 403):
+        return " The key may be wrong or revoked."
+    if code == 429:
+        if out_of_credit(detail):
+            return " The account is out of credit, so trying again will not help."
+        return " The rate limit was hit."
+    return ""
+
+
 def _send(request: urllib.request.Request, timeout: float) -> bytes:
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
 
 
-__all__ = ["HostedEmbeddingClient", "Transport", "batched", "read_embeddings", "redact"]
+__all__ = [
+    "ATTEMPTS",
+    "RETRY_PAUSES_SECONDS",
+    "HostedEmbeddingClient",
+    "Sleep",
+    "TransientEmbeddingError",
+    "Transport",
+    "batched",
+    "out_of_credit",
+    "read_embeddings",
+    "redact",
+]
