@@ -11,14 +11,18 @@ produce all three.
 """
 
 import json
+import logging
 import time
 
 import pytest
 
 from app.services.llm.gateway import (
     HR_FALLBACK_MESSAGE,
+    MAX_PROMPT_CHARACTERS,
     MAX_QUESTION_CHARACTERS,
+    MAX_SECTION_CHARACTERS,
     TIMEOUT_SECONDS,
+    TRUNCATION_NOTE,
     GatewayResult,
     LLMGateway,
     PromptSection,
@@ -115,6 +119,126 @@ def test_an_enormous_question_is_cut_down():
     assert "x" * (MAX_QUESTION_CHARACTERS + 1) not in prompt
     # And the sections are still in there, which is the point.
     assert SECTIONS[0].text in prompt
+
+
+# --- the prompt is bounded (ON-70) ------------------------------------
+#
+# The splitter bounds a section to 1500 characters but passes an over-long
+# paragraph through whole, so a document with no blank line in it arrives
+# as one section the size of the document. Measured on 7 December 2026: a
+# 117,000-character document comes out as a single 116,999-character
+# section, and five of those built a 585,625-character prompt - about
+# 146,000 tokens, more than three times qwen3:8b's 40,960-token context,
+# so the employee got the HR fallback for a question the handbook answers.
+
+
+def one_huge_section(characters: int = 117_000, section_id: int = 11) -> PromptSection:
+    """A section the size of a badly formatted upload."""
+    return PromptSection(
+        section_id=section_id,
+        heading="4.1 PAID TIME OFF",
+        text="Employees accrue one and one quarter days a month. " * (characters // 51),
+        document="badly-formatted.txt",
+    )
+
+
+def test_an_oversized_section_is_cut_to_the_limit():
+    prompt = gateway().build_prompt(QUESTION, [one_huge_section()])
+
+    assert len(prompt) < MAX_PROMPT_CHARACTERS
+    assert TRUNCATION_NOTE in prompt
+
+
+def test_a_cut_section_is_no_longer_than_the_section_limit():
+    """The note is counted inside the limit rather than added to it, so
+    the limit is the limit.
+
+    Against the helper rather than the prompt, because the prompt's blocks
+    are separated by blank lines and a section's own text may contain one -
+    so picking the section back out of a prompt would be guesswork.
+    """
+    huge = one_huge_section()
+
+    text = gateway()._bounded_text(huge)
+
+    assert len(text) <= MAX_SECTION_CHARACTERS
+    assert text.endswith(TRUNCATION_NOTE)
+
+
+def test_a_cut_section_does_not_strand_a_word_in_half():
+    huge = one_huge_section()
+
+    bounded = gateway()._bounded_text(huge)
+    kept = bounded.removesuffix(TRUNCATION_NOTE)
+
+    assert bounded != huge.text.strip(), "nothing was cut, so this proves nothing"
+    assert huge.text.startswith(kept)
+    assert huge.text[len(kept)] == " ", "the cut landed inside a word"
+
+
+def test_the_prompt_stays_within_its_limit_whatever_the_sections_contain():
+    """Five of them, which is what retrieval returns, and then twenty,
+    because the bound must not depend on the top-5 cut holding."""
+    for count in (5, 20):
+        sections = [one_huge_section(section_id=n) for n in range(1, count + 1)]
+
+        prompt = gateway().build_prompt(QUESTION, sections)
+
+        assert len(prompt) <= MAX_PROMPT_CHARACTERS, f"{count} sections"
+
+
+def test_a_bounded_prompt_still_carries_the_question_and_the_first_sections():
+    """Cutting the prompt must not cut the thing that was asked, and what
+    gets dropped is the worst match rather than the best one."""
+    sections = [one_huge_section(section_id=n) for n in range(1, 21)]
+
+    prompt = gateway().build_prompt(QUESTION, sections)
+
+    assert prompt.rstrip().endswith(QUESTION)
+    assert "[section:1]" in prompt
+    assert "[section:20]" not in prompt
+
+
+def test_a_well_formed_section_is_never_touched():
+    """The cap would be doing harm if it trimmed ordinary sections: it
+    would be throwing away the approved text the answer comes from. The
+    largest of the 62 real handbook sections measured 873 characters on
+    7 December 2026, so nothing near this limit occurs naturally."""
+    prompt = gateway().build_prompt(QUESTION, SECTIONS)
+
+    for section in SECTIONS:
+        assert section.text in prompt
+    assert TRUNCATION_NOTE not in prompt
+
+
+def test_cutting_a_section_says_which_document_it_came_from(caplog):
+    """Or nobody can find the upload that needs reformatting."""
+    with caplog.at_level(logging.WARNING, logger="app.services.llm.gateway"):
+        gateway().build_prompt(QUESTION, [one_huge_section()])
+
+    assert any(record.levelno >= logging.WARNING for record in caplog.records)
+    assert "badly-formatted.txt" in caplog.text
+    assert "section 11" in caplog.text
+
+
+def test_dropping_a_section_for_the_prompt_limit_is_logged(caplog):
+    sections = [one_huge_section(section_id=n) for n in range(1, 21)]
+
+    with caplog.at_level(logging.WARNING, logger="app.services.llm.gateway"):
+        gateway().build_prompt(QUESTION, sections)
+
+    assert "reached its" in caplog.text
+    assert "badly-formatted.txt" in caplog.text
+
+
+def test_the_provider_is_never_sent_an_unbounded_prompt():
+    """The bound is worth nothing if it is only applied to the string a
+    test looks at."""
+    mock = MockLLM()
+
+    gateway(mock).answer(QUESTION, [one_huge_section(section_id=n) for n in range(1, 21)])
+
+    assert len(mock.prompts[0]) <= MAX_PROMPT_CHARACTERS
 
 
 def test_the_question_is_marked_as_a_question():

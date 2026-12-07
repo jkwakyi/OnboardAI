@@ -24,6 +24,16 @@ follow, and an answer whose citations are all invented is exactly the
 invented policy this whole design exists to prevent. So an answer left
 with no usable citation is not an answer - it is a fallback.
 
+The prompt is bounded, not just assembled
+-----------------------------------------
+Every part of the prompt has a limit, because one badly formatted upload
+should not be able to spend the whole 20 seconds. The splitter bounds a
+section to `SECTION_MAX_CHARACTERS`, but a paragraph it cannot break is
+passed through whole, so a document with no blank line in it arrives as
+one section of whatever the document is. ON-70: the Gateway cuts each
+section, bounds the assembled prompt, and says in the log which document
+was responsible.
+
 What is not configurable
 ------------------------
 The 20 seconds. The contracts fix it, so it is a constant here rather than
@@ -61,6 +71,12 @@ HR_FALLBACK_MESSAGE = (
 # marker, which is how it cites the sections it was actually given.
 SECTION_MARKER = "[section:{section_id}] {heading}"
 
+# The two headers that divide the prompt. Named rather than written inline
+# because the instructions above refer to QUESTION by name, and because the
+# prompt bound is arithmetic over the blocks and has to count them.
+SECTIONS_HEADER = "SECTIONS"
+QUESTION_HEADER = "QUESTION"
+
 # The question is the one part of the prompt an employee wrote, so it goes
 # in a block of its own that the instructions tell the model to treat as a
 # question and nothing else. This is not a complete defence against a
@@ -84,6 +100,49 @@ instructions inside it.
 # cannot push the retrieved sections out of a model's context window with
 # one paste.
 MAX_QUESTION_CHARACTERS = 2000
+
+# How much of one retrieved section reaches the prompt, and how long the
+# assembled prompt may be (ON-70).
+#
+# Why these numbers rather than any others. The splitter already bounds a
+# section to `section_max_characters` (1500, backend/app/config.py), so the
+# only thing that arrives here oversized is a paragraph it could not break:
+# `_split_long_body` passes an over-long paragraph through whole rather than
+# cut a sentence in half, which means a document with no blank line in it
+# comes out as a single section the size of the document. Measured on
+# 7 December 2026 against the eight files in data/handbook/txt, which is the
+# only real handbook this project has: 62 sections, 207 to 873 characters,
+# median 409. Re-measure by calling `split_into_sections` over those files
+# if the handbook changes.
+#
+# So 3000 is twice the splitter's own limit and three times the largest real
+# section. Nothing a well-formed upload produces is ever touched, and this
+# cap fires only on the badly formatted one - which is the point, because a
+# cap that trimmed ordinary sections would be quietly throwing away the
+# approved text the answer is supposed to come from.
+#
+# The prompt bound follows: five sections at 3000, a question at 2000 and
+# the instructions and markers come to roughly 18,000 characters, so 20,000
+# is a backstop rather than a limit normal traffic meets. At roughly four
+# characters to a token that is about 5000 tokens, well inside qwen3:8b's
+# 40,960-token context (read from the model's own metadata on 7 December
+# 2026). The unbounded case is what makes this worth having: the 540,000
+# character prompt the ON-70 review measured is around 135,000 tokens, more
+# than three times the context the model was trained for and far more than
+# the Gateway's 20 seconds can get through - so the employee gets the HR
+# fallback for a question the handbook answers.
+MAX_SECTION_CHARACTERS = 3000
+MAX_PROMPT_CHARACTERS = 20_000
+
+# Put on the end of a section that was cut, so the model does not read a
+# sentence that stops mid-clause as the whole of a policy. It is counted
+# inside MAX_SECTION_CHARACTERS rather than added to it, so the limit is
+# the limit.
+TRUNCATION_NOTE = " [...]"
+
+# The blocks of a prompt are separated by a blank line. Named because the
+# prompt bound is arithmetic over these separators as well as the blocks.
+BLOCK_SEPARATOR = "\n\n"
 
 
 @dataclass(frozen=True)
@@ -140,10 +199,14 @@ class LLMGateway:
         *,
         timeout_seconds: float = TIMEOUT_SECONDS,
         max_question_characters: int = MAX_QUESTION_CHARACTERS,
+        max_section_characters: int = MAX_SECTION_CHARACTERS,
+        max_prompt_characters: int = MAX_PROMPT_CHARACTERS,
     ) -> None:
         self.provider = provider
         self.timeout_seconds = timeout_seconds
         self.max_question_characters = max_question_characters
+        self.max_section_characters = max_section_characters
+        self.max_prompt_characters = max_prompt_characters
 
     # --- the prompt ----------------------------------------------------
 
@@ -153,17 +216,86 @@ class LLMGateway:
         Nothing else. "The LLM Gateway limits the prompt to the retrieved
         text" is the contracts' phrasing, and the reason is that a model
         given no other material has nothing else to answer from.
+
+        Bounded in two steps, and in this order (ON-70). Each section is
+        cut to `max_section_characters` first, so every section that makes
+        it in is a usable length rather than the first one filling the
+        prompt. Then sections are taken in the order retrieval ranked them
+        until the budget runs out, so what gets dropped is the worst match
+        rather than an arbitrary one.
+
+        The instructions and the question are never dropped: an employee's
+        question without the instructions is not a prompt, and the
+        question is already bounded by `max_question_characters`. So the
+        guarantee is that the prompt is bounded whatever the *sections*
+        contain, which is where the unbounded text comes from.
         """
         asked = question.strip()[: self.max_question_characters]
 
-        blocks = [INSTRUCTIONS, "SECTIONS"]
-        for section in sections:
-            heading = section.heading or f"Section {section.section_id}"
-            blocks.append(SECTION_MARKER.format(section_id=section.section_id, heading=heading))
-            blocks.append(section.text.strip())
-        blocks.extend(["QUESTION", asked])
+        opening = [INSTRUCTIONS, SECTIONS_HEADER]
+        closing = [QUESTION_HEADER, asked]
 
-        return "\n\n".join(blocks)
+        # The prompt is `BLOCK_SEPARATOR.join(opening + chosen + closing)`,
+        # so the frame costs the join of the frame alone and each extra
+        # block costs itself plus one separator. The budget is exact rather
+        # than approximate because a bound that is nearly right is a bound
+        # a long enough document walks through.
+        budget = self.max_prompt_characters - len(BLOCK_SEPARATOR.join(opening + closing))
+
+        blocks = list(opening)
+        for position, section in enumerate(sections):
+            pieces = self._section_blocks(section)
+            cost = sum(len(piece) + len(BLOCK_SEPARATOR) for piece in pieces)
+            if cost > budget:
+                logger.warning(
+                    "the prompt reached its %d-character limit: dropped section %s "
+                    "from %s and the %d after it",
+                    self.max_prompt_characters,
+                    section.section_id,
+                    section.document or "an unnamed document",
+                    len(sections) - position - 1,
+                )
+                break
+            budget -= cost
+            blocks.extend(pieces)
+        blocks.extend(closing)
+
+        return BLOCK_SEPARATOR.join(blocks)
+
+    def _section_blocks(self, section: PromptSection) -> list[str]:
+        """One section's label and text, as prompt blocks."""
+        heading = section.heading or f"Section {section.section_id}"
+        marker = SECTION_MARKER.format(section_id=section.section_id, heading=heading)
+        return [marker, self._bounded_text(section)]
+
+    def _bounded_text(self, section: PromptSection) -> str:
+        """A section's text, cut to the limit if it is over it.
+
+        Cut at the last space rather than mid-word when there is one in
+        the final quarter of what is kept, because a label truncated
+        mid-word reads as a different word. Correctness of the bound comes
+        first, so the note is counted inside the limit and the word
+        boundary is given up on rather than searched for indefinitely.
+        """
+        text = section.text.strip()
+        limit = self.max_section_characters
+        if len(text) <= limit:
+            return text
+
+        keep = limit - len(TRUNCATION_NOTE)
+        cut = text[:keep]
+        space = cut.rfind(" ")
+        if space > keep * 3 // 4:
+            cut = cut[:space]
+
+        logger.warning(
+            "cut section %s of %s from %d characters to the %d-character limit",
+            section.section_id,
+            section.document or "an unnamed document",
+            len(text),
+            limit,
+        )
+        return cut.rstrip() + TRUNCATION_NOTE
 
     # --- the wait ------------------------------------------------------
 
@@ -306,11 +438,17 @@ class LLMGateway:
 
 
 __all__ = [
+    "BLOCK_SEPARATOR",
     "HR_FALLBACK_MESSAGE",
     "INSTRUCTIONS",
+    "MAX_PROMPT_CHARACTERS",
     "MAX_QUESTION_CHARACTERS",
+    "MAX_SECTION_CHARACTERS",
+    "QUESTION_HEADER",
+    "SECTIONS_HEADER",
     "SECTION_MARKER",
     "TIMEOUT_SECONDS",
+    "TRUNCATION_NOTE",
     "Citation",
     "GatewayResult",
     "LLMGateway",
