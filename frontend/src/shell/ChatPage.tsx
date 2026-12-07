@@ -90,13 +90,18 @@ export const FALLBACK_LABEL = 'No answer found'
  * out afterwards that it was all kept is the kind of surprise that stops
  * them using it.
  *
- * One sentence, and only what is true today. **It states no retention
- * period**: how long the questions are kept has not been decided, and a
- * page that invents a number is worse than a page that is quiet about
- * one. If a period is set, this is where it belongs.
+ * One sentence, and only what is true today. The retention period is
+ * Jared's decision of 7 December 2026: questions and their answers are
+ * kept for 90 days so HR can review them.
+ *
+ * **Ninety days is policy, not something this code does.** No job
+ * deletes a chat log, here or on the server, so nothing enforces the
+ * period yet — which is why the sentence says the questions are kept for
+ * 90 days and stops there. It must not say they are deleted afterwards:
+ * that would describe behaviour nobody has built.
  */
 export const PRIVACY_NOTICE =
-  'Questions you ask are saved, and HR administrators can read them.'
+  'Questions you ask are saved for HR to review, and kept for 90 days.'
 
 /** How to work the box, under the box. */
 export const COMPOSER_HELPER = `${PRIVACY_NOTICE} Press Enter to send, Shift+Enter for a new line.`

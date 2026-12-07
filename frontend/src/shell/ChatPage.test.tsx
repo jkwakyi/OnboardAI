@@ -126,6 +126,11 @@ it('opens with nothing asked and says what the answers are drawn from', () => {
 // Every question is stored against the person who asked it, for HR to
 // read (ON-47). People ask an HR assistant things they would not ask a
 // colleague, and the page used to say nothing at all about it.
+//
+// The period is 90 days, Jared's decision of 7 December 2026. It is
+// policy only: nothing in the system deletes a chat log when it expires,
+// so the notice says the questions are kept that long and claims no
+// deletion.
 
 it('says that questions are saved, and who can read them, before anything is typed', () => {
   open()
@@ -167,12 +172,36 @@ it('ties the notice to the question box, so it is heard and not only seen', () =
 it('states it in words that cannot quietly change', () => {
   /**
    * The literal, so the sentence cannot be softened into saying nothing.
-   * It says what is true today and no more: the questions are saved and
-   * HR can read them. **It must not state a retention period** — how
-   * long they are kept has not been decided, and a page that invents one
-   * is worse than a page that is silent.
+   * It carries the retention period as well as the fact of storage: 90
+   * days, Jared's decision of 7 December 2026. The period is the part
+   * most likely to drift once somebody edits the copy, so it is pinned
+   * here.
+   *
+   * It stops at "kept for 90 days" on purpose. Nothing deletes a chat
+   * log after 90 days — no retention job exists — so a sentence that
+   * promised deletion would be describing behaviour nobody has built.
    */
-  expect(PRIVACY_NOTICE).toBe('Questions you ask are saved, and HR administrators can read them.')
+  expect(PRIVACY_NOTICE).toBe('Questions you ask are saved for HR to review, and kept for 90 days.')
+})
+
+it('names the retention period in the words the page shows, not only in the constant', () => {
+  // The period reaches the screen, and reaches it as "90 days" rather
+  // than as some other spelling of three months.
+  open()
+
+  expect(screen.getByText(/kept for 90 days/i, { selector: 'p' })).toBeInTheDocument()
+})
+
+it('does not tell anybody their questions are deleted, because nothing deletes them', () => {
+  /**
+   * The honest half of the notice. Ninety days is a policy; no job
+   * enforces it. If somebody later writes "and deleted after that" into
+   * the copy without building the job, this fails.
+   */
+  open()
+
+  expect(PRIVACY_NOTICE).not.toMatch(/delet|erase|removed|wiped/i)
+  expect(screen.queryByText(/delet|erase|wiped/i)).not.toBeInTheDocument()
 })
 
 it('cannot send an empty question', () => {
