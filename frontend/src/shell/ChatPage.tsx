@@ -23,6 +23,15 @@
  * starts an empty page. Inventing a tenth endpoint to fix that is not
  * this ticket's to do.
  *
+ * **No failure is rethrown from a handler here (ON-75).** The two classes
+ * the API client promises are not the only things that can go wrong — a
+ * bug on this page, a reply the client could not read, an aborted
+ * request — and a throw out of an async event handler reaches nowhere
+ * React can render. The turn then sits in "Searching the HR documents…"
+ * for ever with nothing to press. So every failure becomes a failed turn
+ * the employee can retry, and the unexpected ones are logged for whoever
+ * has to find them.
+ *
  * **The wait can be twenty seconds.** That is the LLM Gateway's timeout
  * and the worst case is a model that never answers, so the pending turn
  * is a visible part of the transcript saying the question is being
@@ -35,6 +44,7 @@ import {
   ApiError,
   MAX_QUESTION_CHARACTERS,
   NetworkError,
+  UNKNOWN_MESSAGE,
   askQuestion,
   sendToHr,
   type ChatAnswer,
@@ -71,11 +81,48 @@ export const EMPTY_DESCRIPTION =
 /** Shown on a turn the AI path declined to answer. */
 export const FALLBACK_LABEL = 'No answer found'
 
+/**
+ * What the page says about where a question goes (ON-76).
+ *
+ * Every question is stored against the person who asked it so that HR
+ * can read it (ON-47), and the page said nothing about it at all. People
+ * ask an HR assistant things they would not ask a colleague, and finding
+ * out afterwards that it was all kept is the kind of surprise that stops
+ * them using it.
+ *
+ * One sentence, and only what is true today. The retention period is
+ * Jared's decision of 7 December 2026: questions and their answers are
+ * kept for 90 days so HR can review them.
+ *
+ * **Ninety days is policy, not something this code does.** No job
+ * deletes a chat log, here or on the server, so nothing enforces the
+ * period yet — which is why the sentence says the questions are kept for
+ * 90 days and stops there. It must not say they are deleted afterwards:
+ * that would describe behaviour nobody has built.
+ */
+export const PRIVACY_NOTICE =
+  'Questions you ask are saved for HR to review, and kept for 90 days.'
+
+/** How to work the box, under the box. */
+export const COMPOSER_HELPER = `${PRIVACY_NOTICE} Press Enter to send, Shift+Enter for a new line.`
+
 /** The button, and what replaces it once the question is with HR. */
 export const SEND_TO_HR_LABEL = 'Send to HR'
 export const SENT_TO_HR_LABEL = 'Sent to HR'
-export const SENT_TO_HR_DETAIL =
-  'HR has your question and will reply to you here.'
+
+/**
+ * What the confirmation may claim, which is less than it used to (ON-76).
+ *
+ * It said "HR has your question and will reply to you here". Nothing
+ * replies, and nothing arrives here: HR reading an escalation is ON-21
+ * and an employee seeing a reply is ON-22, and neither is built. An
+ * employee who believed it waited on this page for something that cannot
+ * come — and stopped chasing the answer anywhere it could.
+ *
+ * So it says what did happen and promises nothing. When ON-22 gives a
+ * reply somewhere to appear, this sentence can say so.
+ */
+export const SENT_TO_HR_DETAIL = 'It is saved for HR to review.'
 
 /**
  * What a question is labelled as while it is in flight.
@@ -102,7 +149,38 @@ export function canRetry(failure: unknown): boolean {
     // 401 has already signed the person out from the API client.
     return ![401, 422].includes(failure.status)
   }
-  return false
+  // Anything else is a failure nobody planned for, and nothing is known
+  // about it — least of all that it is permanent. A dead end is the one
+  // outcome that cannot be right, so the retry is offered (ON-75).
+  return true
+}
+
+/**
+ * What to show the person for a failure (ON-75).
+ *
+ * `ApiError` and `NetworkError` carry wording written for them — the
+ * backend's own `detail` where it sent one. Anything else carries wording
+ * written for a developer: "undefined is not a function" tells an
+ * employee nothing and reads as though they broke something, so it is
+ * replaced rather than shown.
+ */
+export function messageFor(failure: unknown): string {
+  if (failure instanceof ApiError || failure instanceof NetworkError) return failure.message
+  return UNKNOWN_MESSAGE
+}
+
+/**
+ * Put an unexpected failure where a developer can find it.
+ *
+ * Nothing is rethrown from the handlers below, which is the point: a
+ * throw out of an async event handler reaches nowhere React can render
+ * and leaves the turn frozen. But a failure that is neither reported to
+ * the person nor recorded anywhere is one nobody will ever fix, so the
+ * two expected classes pass quietly and everything else is logged.
+ */
+function reportUnexpected(failure: unknown): void {
+  if (failure instanceof ApiError || failure instanceof NetworkError) return
+  console.error('OnboardAI chat: unexpected failure handling a turn', failure)
 }
 
 /** A citation's two lines: which document, and where in it. */
@@ -145,7 +223,12 @@ export default function ChatPage() {
           ),
         )
       } catch (failure) {
-        if (!(failure instanceof ApiError || failure instanceof NetworkError)) throw failure
+        // Every failure, not only the two the API client promises. A
+        // rethrow from here goes into an async event handler, which is
+        // nowhere React can render it, and the turn then sits in
+        // "Searching the HR documents…" for ever with nothing to press
+        // (ON-75). Whatever it was, it is one failed turn.
+        reportUnexpected(failure)
         setTurns((current) =>
           current.map((turn) =>
             turn.id === id
@@ -153,7 +236,7 @@ export default function ChatPage() {
                   state: 'failed',
                   id,
                   question: asked,
-                  message: failure.message,
+                  message: messageFor(failure),
                   canRetry: canRetry(failure),
                 }
               : turn,
@@ -179,10 +262,12 @@ export default function ChatPage() {
         await sendToHr(api, chatLogId)
         setEscalated((current) => ({ ...current, [chatLogId]: { state: 'sent' } }))
       } catch (failure) {
-        if (!(failure instanceof ApiError || failure instanceof NetworkError)) throw failure
+        // As above: any failure leaves the button there to press again,
+        // because a rethrow leaves it spinning for ever instead.
+        reportUnexpected(failure)
         setEscalated((current) => ({
           ...current,
-          [chatLogId]: { state: 'failed', message: failure.message },
+          [chatLogId]: { state: 'failed', message: messageFor(failure) },
         }))
       }
     },
@@ -237,7 +322,11 @@ export default function ChatPage() {
         <FormField
           as="textarea"
           error={tooLong ? `Questions are limited to ${MAX_QUESTION_CHARACTERS} characters.` : undefined}
-          helper="Press Enter to send, Shift+Enter for a new line."
+          /* The field's helper rather than a line of its own, so
+             `aria-describedby` reads the notice out when the box takes
+             focus: that is the moment before typing, which is the only
+             moment it is any use (ON-76). */
+          helper={COMPOSER_HELPER}
           label="Your question"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {

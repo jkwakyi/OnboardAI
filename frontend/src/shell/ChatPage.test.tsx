@@ -25,13 +25,16 @@ import { EMPLOYEE_TOKEN, HR_TOKEN, renderApp } from '../test/renderApp'
 import {
   EMPTY_TITLE,
   FALLBACK_LABEL,
+  PRIVACY_NOTICE,
+  SENT_TO_HR_DETAIL,
   SENT_TO_HR_LABEL,
   SEND_TO_HR_LABEL,
   WAITING_LABEL,
   canRetry,
   citationLabels,
+  messageFor,
 } from './ChatPage'
-import { ApiError, NetworkError } from '../api'
+import { ApiError, NetworkError, UNKNOWN_MESSAGE } from '../api'
 
 /** What the backend actually answers with, from ON-47's `AskResponse`. */
 const ANSWERED = {
@@ -43,11 +46,23 @@ const ANSWERED = {
   fallback: false,
 }
 
+/**
+ * What the Gateway answers with when it declines (ON-76).
+ *
+ * The second sentence used to be "Please send the question to HR and
+ * someone will reply to you here." Nothing replies and nothing arrives
+ * here — HR reading an escalation is ON-21 and an employee seeing a
+ * reply is ON-22, and neither is built — so the Gateway's wording now
+ * offers the button and promises nothing. This fixture is the page's
+ * input, so it has to be the sentence the backend actually sends;
+ * keeping the old one here pinned the promise in place while the test
+ * named after removing it passed.
+ */
 const FELL_BACK = {
   id: 13,
   answer:
     'I could not find an answer to that in the approved HR documents. ' +
-    'Please send the question to HR and someone will reply to you here.',
+    'You can send this question to HR.',
   citations: [],
   fallback: true,
 }
@@ -104,6 +119,89 @@ it('opens with nothing asked and says what the answers are drawn from', () => {
 
   expect(screen.getByText(EMPTY_TITLE)).toBeInTheDocument()
   expect(screen.getByText(/documents HR has approved/i)).toBeInTheDocument()
+})
+
+// --- what the page tells people about their questions (ON-76) -----------
+//
+// Every question is stored against the person who asked it, for HR to
+// read (ON-47). People ask an HR assistant things they would not ask a
+// colleague, and the page used to say nothing at all about it.
+//
+// The period is 90 days, Jared's decision of 7 December 2026. It is
+// policy only: nothing in the system deletes a chat log when it expires,
+// so the notice says the questions are kept that long and claims no
+// deletion.
+
+it('says that questions are saved, and who can read them, before anything is typed', () => {
+  open()
+
+  // A substring, because the notice shares its paragraph with how to
+  // work the box. The paragraph is the field's helper text.
+  expect(screen.getByText(PRIVACY_NOTICE, { exact: false, selector: 'p' })).toBeInTheDocument()
+})
+
+it('is still saying so once the transcript has something in it', async () => {
+  // The notice sits with the box rather than in the empty state, which
+  // is the only version of it that is there when somebody asks a second
+  // question.
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(screen.getByText(PRIVACY_NOTICE, { exact: false, selector: 'p' })).toBeInTheDocument()
+})
+
+it('ties the notice to the question box, so it is heard and not only seen', () => {
+  /**
+   * `aria-describedby` is why this is the field's helper text rather
+   * than a line somewhere above it: a screen reader reads it when the
+   * box takes focus, which is the moment before typing.
+   */
+  open()
+  const box = screen.getByLabelText('Your question')
+
+  const described = (box.getAttribute('aria-describedby') ?? '')
+    .split(' ')
+    .filter(Boolean)
+    .map((id) => document.getElementById(id)?.textContent ?? '')
+    .join(' ')
+
+  expect(described).toContain(PRIVACY_NOTICE)
+})
+
+it('states it in words that cannot quietly change', () => {
+  /**
+   * The literal, so the sentence cannot be softened into saying nothing.
+   * It carries the retention period as well as the fact of storage: 90
+   * days, Jared's decision of 7 December 2026. The period is the part
+   * most likely to drift once somebody edits the copy, so it is pinned
+   * here.
+   *
+   * It stops at "kept for 90 days" on purpose. Nothing deletes a chat
+   * log after 90 days — no retention job exists — so a sentence that
+   * promised deletion would be describing behaviour nobody has built.
+   */
+  expect(PRIVACY_NOTICE).toBe('Questions you ask are saved for HR to review, and kept for 90 days.')
+})
+
+it('names the retention period in the words the page shows, not only in the constant', () => {
+  // The period reaches the screen, and reaches it as "90 days" rather
+  // than as some other spelling of three months.
+  open()
+
+  expect(screen.getByText(/kept for 90 days/i, { selector: 'p' })).toBeInTheDocument()
+})
+
+it('does not tell anybody their questions are deleted, because nothing deletes them', () => {
+  /**
+   * The honest half of the notice. Ninety days is a policy; no job
+   * enforces it. If somebody later writes "and deleted after that" into
+   * the copy without building the job, this fails.
+   */
+  open()
+
+  expect(PRIVACY_NOTICE).not.toMatch(/delet|erase|removed|wiped/i)
+  expect(screen.queryByText(/delet|erase|wiped/i)).not.toBeInTheDocument()
 })
 
 it('cannot send an empty question', () => {
@@ -409,16 +507,67 @@ it('sends the chat log id, and not the question', async () => {
   expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: FELL_BACK.id })
 })
 
+/**
+ * The confirmation that replaces the button.
+ *
+ * Found by shape rather than by its wording, because the wording is what
+ * several of these tests are about. The sentence wraps a `<strong>` in a
+ * `<span>`, so both the span and its `<p>` carry the text; the span is
+ * the one that holds the live region.
+ */
+function findConfirmation(): Promise<HTMLElement> {
+  return screen.findByText(
+    (_content, element) =>
+      element?.tagName === 'SPAN' &&
+      (element.textContent ?? '').startsWith(`${SENT_TO_HR_LABEL}.`),
+  )
+}
+
 it('says the question is with HR once it is sent', async () => {
   const user = await askAndFallBack()
   fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
-  expect(await screen.findByText(new RegExp(SENT_TO_HR_LABEL))).toBeInTheDocument()
-  // By selector, because the sentence spans a <strong> inside its
-  // <span>, so both the span and its <p> match the text.
-  expect(screen.getByText(/will reply to you here/i, { selector: 'span' })).toBeInTheDocument()
+  expect(await findConfirmation()).toHaveTextContent(SENT_TO_HR_DETAIL)
+})
+
+it('promises no reply, because there is nowhere for one to arrive', async () => {
+  /**
+   * It used to say "HR has your question and will reply to you here".
+   * Nothing replies: HR reading an escalation is ON-21 and an employee
+   * seeing a reply is ON-22, and neither is built. So the page said the
+   * one thing it could not deliver, and an employee who believed it
+   * waited on this page for something that cannot come (ON-76).
+   *
+   * **Read over the whole card, not the confirmation alone.** The
+   * promise was in two places: the confirmation, and the fallback answer
+   * printed straight above the button, which comes from the Gateway. An
+   * earlier version of this test scoped these assertions to the
+   * confirmation's `<span>` and passed with "someone will reply to you
+   * here" on screen in larger and earlier text. A test named for a
+   * promise the page does not make has to fail if any part of the card
+   * makes it.
+   */
+  const user = await askAndFallBack()
+  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+  await findConfirmation()
+
+  const card = screen.getByRole('region', { name: /you asked/i })
+  // That the answer is inside what is being read, so the two negatives
+  // below are made over the card's real text rather than over nothing.
+  expect(card).toHaveTextContent(FELL_BACK.answer)
+  expect(card.textContent).not.toMatch(/repl/i)
+  // The word, so "there" and "where" do not count as promises.
+  expect(card.textContent).not.toMatch(/\bhere\b/i)
+})
+
+it('confirms the sending in words that cannot quietly change', () => {
+  // The literal, like the fallback wording tests: a promise of a reply
+  // creeping back in has to fail something.
+  expect(SENT_TO_HR_DETAIL).toBe('It is saved for HR to review.')
 })
 
 it('announces that the question reached HR', async () => {
@@ -434,8 +583,7 @@ it('announces that the question reached HR', async () => {
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
-  const confirmation = await screen.findByText(/will reply to you here/i, { selector: 'span' })
-  expect(confirmation).toHaveAttribute('aria-live', 'polite')
+  expect(await findConfirmation()).toHaveAttribute('aria-live', 'polite')
 })
 
 it('replaces the button rather than disabling it', async () => {
@@ -612,6 +760,123 @@ it('reports an unreachable server rather than failing silently', async () => {
   await ask()
 
   expect(await screen.findByRole('alert')).toHaveTextContent(/could not be reached/i)
+})
+
+// --- a failure nobody planned for --------------------------------------------
+//
+// `ApiError` and `NetworkError` are the two the API client promises. Both
+// of these are something else: a request the browser aborted, which the
+// client rethrows untouched by design, and a `TypeError` from a reply
+// whose headers could not be read. Rethrown out of an async event handler
+// they reach nowhere React can render, and the turn sits in "Searching
+// the HR documents…" for ever with nothing to press.
+
+/** A reply that breaks while the client is reading it. */
+function unreadableResponse(status = 500): Response {
+  return {
+    ok: false,
+    status,
+    headers: {
+      get: () => {
+        throw new TypeError('headers are not available')
+      },
+    },
+    json: async () => ({ detail: 'Server fell over.' }),
+  } as unknown as Response
+}
+
+it('turns a failure of a kind it has never seen into a turn that can be retried', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  open()
+  const user = await ask('How many company holidays are there?')
+
+  // Not stuck: the turn failed, said so, and offers a way forward.
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.queryByText(WAITING_LABEL)).not.toBeInTheDocument()
+
+  const again = await screen.findByRole('button', { name: 'Try again' })
+  await user.click(again)
+  expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+
+  // And it is not swallowed: a bug nobody can see is a bug nobody fixes.
+  expect(logged).toHaveBeenCalled()
+})
+
+it('recovers from an aborted request, which the client rethrows untouched', async () => {
+  /**
+   * The client's one documented escape hatch: an abort is the caller's
+   * own doing, so it comes back as a `DOMException` rather than either of
+   * the two classes this page used to check for. Anything that cancels a
+   * request in the browser produces one.
+   */
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  fetchMock.mockImplementationOnce(() =>
+    Promise.reject(new DOMException('aborted', 'AbortError')),
+  )
+  open()
+  await ask()
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+})
+
+it('does not show an employee a message written for a developer', async () => {
+  /**
+   * A thrown `TypeError` carries wording like "undefined is not a
+   * function", which tells an employee nothing and reads as though they
+   * broke something. The two classes the client raises are worded for a
+   * person, so theirs is shown as it is.
+   */
+  expect(messageFor(new TypeError('x.y is not a function'))).toBe(UNKNOWN_MESSAGE)
+  expect(messageFor('a string nobody should have thrown')).toBe(UNKNOWN_MESSAGE)
+  expect(messageFor(new ApiError(500, 'The answer could not be recorded.'))).toBe(
+    'The answer could not be recorded.',
+  )
+  expect(messageFor(new NetworkError('The server could not be reached.'))).toBe(
+    'The server could not be reached.',
+  )
+})
+
+it('treats a failure it does not recognise as worth trying again', () => {
+  /**
+   * The opposite of a refusal: nothing is known about it, and "we do not
+   * know it is permanent" has to mean the employee is left a way
+   * forward rather than a dead end.
+   */
+  expect(canRetry(new TypeError('boom'))).toBe(true)
+  expect(canRetry('a string nobody should have thrown')).toBe(true)
+  expect(canRetry(undefined)).toBe(true)
+})
+
+it('keeps an unexpected failure to the turn it happened on', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  open()
+  const user = await ask('First question')
+  await screen.findByText(ANSWERED.answer)
+
+  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  await user.type(screen.getByLabelText('Your question'), 'Second question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+
+  await screen.findByRole('alert')
+  // The answered turn is untouched, and the page still takes questions.
+  expect(screen.getByText(ANSWERED.answer)).toBeInTheDocument()
+  expect(logged).toHaveBeenCalled()
+})
+
+it('reports an unexpected failure to send to HR instead of freezing the button', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const user = await askAndFallBack()
+  fetchMock.mockImplementationOnce(() =>
+    Promise.reject(new DOMException('aborted', 'AbortError')),
+  )
+
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.getByRole('button', { name: SEND_TO_HR_LABEL })).toBeEnabled()
+  expect(logged).toHaveBeenCalled()
 })
 
 it('can ask again after a failure', async () => {

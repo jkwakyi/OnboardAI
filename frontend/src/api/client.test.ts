@@ -8,9 +8,9 @@
  * requests with the login token". Most of what follows is about that, and
  * about what the person on the other end is told when a request is refused.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createApiClient } from './client'
+import { REQUEST_TIMEOUT_MS, TIMEOUT_MESSAGE, createApiClient } from './client'
 import { ApiError, NETWORK_MESSAGE, NetworkError, UNKNOWN_MESSAGE } from './errors'
 
 const BASE = 'http://backend.test/api'
@@ -34,6 +34,49 @@ function client(fetchImpl: typeof fetch, token: string | null = null, onUnauthor
 function lastCall(fetchImpl: typeof fetch): [string, RequestInit] {
   return (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0]
 }
+
+/**
+ * A backend that sent the headers and then stalled mid-body.
+ *
+ * `fetch` settles when the headers arrive, so this one resolves straight
+ * away and the wait is entirely in `json()`. A limit on the fetch alone
+ * never sees it. The status is a parameter because the body is read on
+ * two separate paths — for the detail of a refusal, and for the reply
+ * itself — and a bound that covers one of them is not a bound.
+ */
+function stalledBody(status = 200): typeof fetch {
+  return vi.fn(async () => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    json: () => new Promise<unknown>(() => {}),
+  })) as unknown as typeof fetch
+}
+
+/** A backend that accepted the connection and then said nothing. */
+function silent(): { fetchImpl: typeof fetch; answer: (body: unknown) => void } {
+  let release!: (value: Response) => void
+  const fetchImpl = vi.fn(
+    () =>
+      new Promise<Response>((resolveWith) => {
+        release = resolveWith
+      }),
+  ) as unknown as typeof fetch
+  return {
+    fetchImpl,
+    answer: (body) =>
+      release(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 // --- the token ---------------------------------------------------------
 
@@ -279,4 +322,141 @@ describe('a request that gets no answer', () => {
     expect(failure).toBeInstanceOf(DOMException)
     expect(failure).not.toBeInstanceOf(NetworkError)
   })
+})
+
+// --- an answer that never comes ---------------------------------------
+//
+// A refusal and a dead server are both bounded; a server that accepts the
+// connection and then says nothing was not. These watch the outcome
+// rather than awaiting it, so a request that never settles fails the
+// assertion instead of hanging the run — which is the defect itself.
+
+describe('a request that gets no answer within the limit', () => {
+  /** Record how a request ends, without waiting on one that never does. */
+  function watch(promise: Promise<unknown>): () => unknown {
+    let outcome: unknown = 'still waiting'
+    void promise.then(
+      (value: unknown) => {
+        outcome = value
+      },
+      (failure: unknown) => {
+        outcome = failure
+      },
+    )
+    return () => outcome
+  }
+
+  it('gives up rather than leaving the person waiting forever', async () => {
+    vi.useFakeTimers()
+    const { fetchImpl } = silent()
+    const outcome = watch(client(fetchImpl, 'a-token').request('/chat/ask', { method: 'POST' }))
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS)
+
+    // NetworkError rather than ApiError, because the pages decide what to
+    // offer from the class and a timeout is "it never arrived" rather
+    // than "it was refused" — which is what makes it worth retrying.
+    expect(outcome()).toBeInstanceOf(NetworkError)
+    expect(outcome()).not.toBeInstanceOf(ApiError)
+    expect((outcome() as Error).message).toBe(TIMEOUT_MESSAGE)
+  })
+
+  it('does not cut off an answer that arrives just inside it', async () => {
+    vi.useFakeTimers()
+    const { answer, fetchImpl } = silent()
+    const outcome = watch(client(fetchImpl).request('/chat/ask'))
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1)
+    answer({ id: 12, answer: 'Eighteen days.', citations: [], fallback: false })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(outcome()).toEqual({ id: 12, answer: 'Eighteen days.', citations: [], fallback: false })
+  })
+
+  it('waits longer than the LLM Gateway, so a slow answer is never cut off', () => {
+    /**
+     * The literals, not a comparison of the constant with itself. The
+     * Gateway gives up on the model at twenty seconds (`TIMEOUT_SECONDS`)
+     * and answers with the HR fallback, so a request still in flight at
+     * twenty-five is a valid answer on its way back. A later reader
+     * "tidying" thirty down to twenty to match fails here.
+     */
+    expect(REQUEST_TIMEOUT_MS).toBe(30_000)
+    expect(REQUEST_TIMEOUT_MS).toBeGreaterThan(20_000)
+  })
+
+  it('gives up when the headers arrive and the body never finishes', async () => {
+    /**
+     * The limit has to cover the whole exchange, not the headers. `fetch`
+     * settles the moment the headers land, so a server that then stalls
+     * part-way through the body left the employee waiting for ever —
+     * exactly the defect the limit exists to remove, one step later.
+     */
+    vi.useFakeTimers()
+    const outcome = watch(
+      client(stalledBody(), 'a-token').request('/chat/ask', { method: 'POST' }),
+    )
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS)
+
+    expect(outcome()).toBeInstanceOf(NetworkError)
+    expect(outcome()).not.toBeInstanceOf(ApiError)
+    expect((outcome() as Error).message).toBe(TIMEOUT_MESSAGE)
+  })
+
+  it('gives up on a refusal whose body never finishes either', async () => {
+    // The body is read on two paths: the reply itself, and the detail of
+    // a refusal. A bound on one of them is not a bound.
+    vi.useFakeTimers()
+    const outcome = watch(client(stalledBody(500), 'a-token').request('/chat/ask'))
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS)
+
+    expect(outcome()).toBeInstanceOf(NetworkError)
+    expect((outcome() as Error).message).toBe(TIMEOUT_MESSAGE)
+  })
+
+  it('leaves no timer behind once the answer has arrived', async () => {
+    // A page asks a question per turn. A timer left armed for every one
+    // of them fires into a request that finished long ago.
+    vi.useFakeTimers()
+
+    await client(replying({ ok: true })).request('/documents')
+
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('leaves no timer behind when the request was refused', async () => {
+    // The clearing belongs in a `finally`, not on the success path: a
+    // page whose requests mostly fail is the one that most needs the
+    // timers gone.
+    vi.useFakeTimers()
+
+    await expect(
+      client(replying({ detail: 'nope' }, { status: 403 })).request('/documents'),
+    ).rejects.toBeInstanceOf(ApiError)
+
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('leaves no timer behind when the server could not be reached', async () => {
+    vi.useFakeTimers()
+    const fetchImpl = vi.fn(async () => {
+      throw new TypeError('Failed to fetch')
+    }) as unknown as typeof fetch
+
+    await expect(client(fetchImpl).request('/documents')).rejects.toBeInstanceOf(NetworkError)
+
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  /*
+   * There is deliberately no "leaves no timer behind when the wait ran
+   * out" here. A timer that has fired is no longer counted whether or
+   * not it was cleared, so such a test passes with the clearing removed
+   * altogether: it cannot fail, and a test that cannot fail reads as
+   * cover it does not provide. The two above are the ones that bite —
+   * both were red with the clearing moved out of the `finally` and onto
+   * the success path.
+   */
 })
