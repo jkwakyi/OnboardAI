@@ -1,0 +1,93 @@
+/*
+ * The HR Inbox Page (ON-21).
+ *
+ * Tokens only - every value here is a variable from ON-63. A page that
+ * names its own colours or spacings is a page the theme cannot reach, and
+ * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
+ */
+
+.inbox {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.inbox__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/*
+ * One question. Separated by a rule rather than by spacing alone, because
+ * a reply box and the next person's question run together otherwise and
+ * it stops being obvious which question a reply belongs to.
+ */
+.inbox__item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.inbox__item + .inbox__item {
+  padding-top: var(--space-5);
+  border-top: var(--border-width) solid var(--border);
+}
+
+.inbox__question {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-height-body);
+  /* A question is typed by a person and can run on without a space. */
+  overflow-wrap: anywhere;
+}
+
+/* The name and the wait, on one line that wraps when it has to. */
+.inbox__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.inbox__asker {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.inbox__reply {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-input);
+  background: var(--surface-2);
+}
+
+/* The same treatment as a card's section label, from the same tokens. */
+.inbox__reply-label {
+  margin: 0;
+  color: var(--label-color);
+  font-size: var(--label-size);
+  font-weight: var(--label-weight);
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+}
+
+.inbox__reply-text {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+  /* HR's own line breaks are part of what they wrote. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
