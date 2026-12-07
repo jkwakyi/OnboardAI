@@ -172,6 +172,30 @@ def _derive(password: bytes, salt: bytes, params: ScryptParams) -> bytes:
     )
 
 
+# Hashed in place of a password that cannot be hashed. The value is
+# irrelevant - the derived key is discarded - and only the cost matters.
+# scrypt's cost does not depend on the length of the password, so a short
+# filler costs what a real passphrase costs.
+_FILLER_PASSWORD = b"no password anybody has"
+
+
+def _spend_one_derivation() -> None:
+    """Spend one password check's worth of work and discard the result.
+
+    What makes a refused input cost the same as an answered one. At the
+    cost this deployment hashes at, which is also the cost the no-account
+    path pays in `spend_verification_time`, so the two agree.
+
+    It swallows its own failures on purpose: a deployment can configure
+    parameters asking for more memory than the machine will hand over, and
+    a refused password has to stay a refusal rather than become a 500.
+    """
+    try:
+        _derive(_FILLER_PASSWORD, secrets.token_bytes(SALT_BYTES), current_params())
+    except (ValueError, OverflowError, MemoryError, TypeError):
+        pass
+
+
 def hash_password(password: str, *, params: ScryptParams | None = None) -> str:
     """Hash a password for storage, salt and parameters included.
 
@@ -203,11 +227,36 @@ def verify_password(password: str, stored: str) -> bool:
     handling a login has nothing useful to do with the difference between a
     wrong password and a corrupt hash, and an exception escaping here would
     turn a bad password into a 500.
+
+    Every answer costs one scrypt derivation, including the refusals. An
+    input this function rejects without hashing - an empty password, one
+    past MAX_PASSWORD_BYTES, a stored hash it cannot read - would otherwise
+    return in microseconds while the no-account path next door spends a
+    quarter of a second in `spend_verification_time`, and the gap between
+    the two answers which addresses have accounts. Measured at the shipped
+    cost on 7 December 2026: 0.007 ms to refuse an 800-character password
+    for an address that has an account against 240 ms for one that does
+    not, a factor of about 33,000.
     """
     try:
         params, salt, expected = _parse(stored)
+    except (ValueError, OverflowError, MemoryError, TypeError):
+        # Nothing to compare against. There is no honest answer but False,
+        # and a corrupt row must not answer faster than a good one.
+        _spend_one_derivation()
+        return False
+    try:
         candidate = _derive(_normalise(password), salt, params)
     except (ValueError, OverflowError, MemoryError, TypeError):
+        # The password is empty or far longer than any passphrase. Still
+        # refused - but at the price of a real check, so that the refusal
+        # says nothing about whether the address is registered.
+        #
+        # At the cost this deployment uses, not the cost in the stored hash
+        # the parse just produced: `_derive` may well have refused those
+        # parameters for asking too much memory, and asking for them a
+        # second time is how a refusal becomes an unbounded allocation.
+        _spend_one_derivation()
         return False
     return hmac.compare_digest(candidate, expected)
 
