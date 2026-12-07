@@ -4,8 +4,10 @@ import re
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine
 
 from app.config import REPO_ROOT, Settings
+from app.db.session import engine_options
 
 
 def test_defaults_point_at_local_services():
@@ -81,6 +83,125 @@ def test_printing_the_settings_does_not_print_the_key(monkeypatch):
     settings = Settings()
     for rendering in (str(settings), repr(settings), str(settings.model_dump())):
         assert "sk-test-not-a-real-key" not in rendering
+
+
+# --- the local model (ON-18, ON-77) ------------------------------------
+#
+# The prompt is not the employee's question: it is the retrieved handbook
+# sections, which is to say HR's documents. Plain http is right for the
+# shipped default and only for it, because there the model is on this
+# machine and there is no network to read.
+
+
+def test_the_shipped_model_url_is_local_and_needs_no_encryption():
+    assert Settings().llm_api_url == "http://127.0.0.1:11434/api/generate"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:11434/api/generate",
+        # The whole of 127.0.0.0/8, not just the one spelling everybody writes.
+        "http://127.0.0.2:11434/api/generate",
+        "http://localhost:11434/api/generate",
+        "http://[::1]:11434/api/generate",
+        # RFC 6761 reserves every name under .localhost for the loopback too.
+        "http://ollama.localhost:11434/api/generate",
+    ],
+)
+def test_plain_http_to_this_machine_is_allowed(url):
+    """The shipped arrangement must keep working without a certificate."""
+    assert Settings(llm_api_url=url).llm_api_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gpu.example:11434/api/generate",
+        "http://192.168.1.40:11434/api/generate",
+        "http://10.0.0.5/api/generate",
+        # Not loopback: it is every interface, which includes the ones
+        # other machines can reach.
+        "http://0.0.0.0:11434/api/generate",
+    ],
+)
+def test_plain_http_to_anywhere_else_is_refused(url):
+    with pytest.raises(ValidationError, match="clear text"):
+        Settings(llm_api_url=url)
+
+
+def test_the_refusal_says_what_to_do_about_it():
+    """A refusal at startup that does not say the fix is just an outage."""
+    with pytest.raises(ValidationError) as refused:
+        Settings(llm_api_url="http://gpu.example:11434/api/generate")
+
+    message = str(refused.value)
+    assert "https://" in message
+    assert "http://127.0.0.1:11434/api/generate" in message
+
+
+def test_https_to_another_host_is_allowed():
+    """Encrypted is the condition, not local."""
+    url = "https://gpu.example/api/generate"
+    assert Settings(llm_api_url=url).llm_api_url == url
+
+
+def test_a_url_that_cannot_be_dialled_is_refused():
+    """No scheme means no host either, so the https question cannot be asked."""
+    with pytest.raises(ValidationError, match="scheme and a host"):
+        Settings(llm_api_url="127.0.0.1:11434/api/generate")
+
+
+# --- the Main Database connection pool (ON-77) -------------------------
+
+
+def test_the_pool_is_sized_here_rather_than_by_the_library():
+    """A default nobody chose cannot be tuned, because nobody knows it is there."""
+    settings = Settings()
+    assert settings.db_pool_size == 10
+    assert settings.db_max_overflow == 5
+
+
+def test_the_pool_size_can_be_changed_from_the_environment(monkeypatch):
+    monkeypatch.setenv("DB_POOL_SIZE", "25")
+    monkeypatch.setenv("DB_MAX_OVERFLOW", "0")
+
+    settings = Settings()
+
+    assert settings.db_pool_size == 25
+    assert settings.db_max_overflow == 0
+
+
+def test_the_configured_pool_size_reaches_the_engine():
+    """The setting is only worth having if `create_engine` is given it."""
+    options = engine_options(
+        "postgresql+psycopg://onboardai:onboardai@localhost:5432/onboardai",
+        Settings(db_pool_size=3, db_max_overflow=1),
+    )
+
+    assert options["pool_size"] == 3
+    assert options["max_overflow"] == 1
+    assert options["pool_pre_ping"] is True
+
+
+def test_sqlite_is_not_given_a_pool_size():
+    """Its pool classes do not take the same arguments, and there is no server.
+
+    The second half is the reason, and it is measured here rather than
+    asserted in a comment: an in-memory SQLite engine refuses
+    `max_overflow` outright, so leaving the pool arguments in would be a
+    crash at import for anybody who pointed DATABASE_URL at one. An
+    assertion about dictionary keys alone would not show that.
+    """
+    url = "sqlite+pysqlite:///:memory:"
+    options = engine_options(url, Settings())
+
+    assert "pool_size" not in options
+    assert "max_overflow" not in options
+    assert create_engine(url, **options) is not None
+
+    with pytest.raises(TypeError, match="max_overflow"):
+        create_engine(url, max_overflow=5, **options)
 
 
 # --- the key stays out of the repository -------------------------------

@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app.api.auth_check import BEARER
 from app.db.models import ChatLog, Document, Section, User
@@ -65,6 +66,26 @@ class ScriptedLLM(LLMProvider):
         )
 
 
+class ConnectionWatchingLLM(ScriptedLLM):
+    """Answers as `ScriptedLLM` does, and records what was still held.
+
+    A SQLAlchemy `Session` holds a connection from the pool for exactly
+    as long as it has a transaction open, so `in_transaction()` at the
+    moment the provider is called is the question "is this request still
+    holding a connection while the model thinks?" asked at the one point
+    where the answer matters.
+    """
+
+    session: Session | None = None
+    in_transaction: list[bool] = []
+
+    def generate(self, prompt: str) -> str:
+        watched = type(self).session
+        assert watched is not None, "the fixture did not supply a session"
+        ConnectionWatchingLLM.in_transaction.append(watched.in_transaction())
+        return super().generate(prompt)
+
+
 @pytest.fixture
 def scripted(monkeypatch):
     ScriptedLLM.output = None
@@ -72,6 +93,16 @@ def scripted(monkeypatch):
     ScriptedLLM.prompts = []
     monkeypatch.setitem(PROVIDERS, "mock", ScriptedLLM)
     return ScriptedLLM
+
+
+@pytest.fixture
+def watching(monkeypatch, db_session, scripted):
+    """`scripted`, but watching the request's session as it answers."""
+    ConnectionWatchingLLM.session = db_session
+    ConnectionWatchingLLM.in_transaction = []
+    monkeypatch.setitem(PROVIDERS, "mock", ConnectionWatchingLLM)
+    yield ConnectionWatchingLLM
+    ConnectionWatchingLLM.session = None
 
 
 @pytest.fixture
@@ -130,12 +161,25 @@ def aimed_at_north(monkeypatch):
 
 @pytest.fixture
 def api(auth_env, db_session, accounts, collection, scripted, monkeypatch):
-    """The endpoint, with both databases replaced by throwaways."""
+    """The endpoint, with both databases replaced by throwaways.
+
+    The client is built rather than entered, the same shape as
+    conftest's `client` fixture, which also does not run startup hooks.
+    Entering it runs the application's startup, and startup dials the
+    real Main Database and the real Vector Database to log whether they
+    are up. This file has deliberately
+    replaced both with throwaways, so those two connection attempts test
+    nothing here and they are the difference between a suite that runs
+    anywhere and one that needs `docker compose up -d` - on a machine
+    where the attempt hangs rather than being refused, the difference
+    between running and not running at all. `test_connections.py` is
+    where reaching the real stores belongs, and it is marked
+    `integration` for exactly this reason.
+    """
     monkeypatch.setattr("app.services.retrieval.service.get_collection", lambda: collection)
     app = create_app()
     app.dependency_overrides[get_session] = lambda: db_session
-    with TestClient(app) as client:
-        yield client
+    yield TestClient(app)
 
 
 def headers_for(accounts, role: str = "employee") -> dict[str, str]:
@@ -298,6 +342,88 @@ def test_the_question_is_stored_as_asked_but_trimmed(
     ask(api, accounts, question="  How much holiday do I get?  ")
 
     assert db_session.scalars(select(ChatLog)).one().question == "How much holiday do I get?"
+
+
+# --- what the request holds while the model thinks (ON-77) --------------
+
+
+def test_no_database_connection_is_held_while_the_model_thinks(
+    api, accounts, handbook, aimed_at_north, watching
+):
+    """The Gateway allows the model 20 seconds. It must not cost a connection.
+
+    Retrieval has finished reading by the time the provider is called,
+    and the pool is shared with every other endpoint, so a request that
+    is still holding a connection here is holding it against logins for
+    as long as the model takes.
+    """
+    response = ask(api, accounts)
+
+    assert response.status_code == 200
+    assert watching.in_transaction == [False]
+
+
+def test_step_9_still_writes_the_chat_after_the_connection_went_back(
+    api, accounts, db_session, handbook, aimed_at_north, watching
+):
+    """Giving the connection up must not cost the chat log.
+
+    The contracts put the save at step 9, after the answer comes back, so
+    the endpoint has to take a connection again - and the row has to be
+    committed on it, which the rollback here is what proves.
+    """
+    returned = ask(api, accounts).json()["id"]
+
+    assert watching.in_transaction == [False]
+    db_session.rollback()
+    assert db_session.get(ChatLog, returned) is not None
+
+
+def test_a_failure_handing_the_connection_back_does_not_lose_the_answer(
+    api, accounts, db_session, handbook, aimed_at_north, monkeypatch
+):
+    """Releasing the connection is housekeeping, not the request.
+
+    Nothing is pending at that point - retrieval only read - so there is
+    nothing to lose if that commit fails, and the rollback behind it ends
+    the transaction just the same. If the database really has gone, step 9
+    is where this request finds out, and it already has the 500 for that;
+    a second place deciding the same thing would be one too many.
+    """
+    real_commit = db_session.commit
+
+    def explode():
+        # Only the release, which is the commit reached before the chat
+        # log row exists.
+        if not any(isinstance(held, ChatLog) for held in db_session):
+            raise OperationalError("COMMIT", {}, Exception("not this time"))
+        real_commit()
+
+    monkeypatch.setattr(db_session, "commit", explode)
+
+    response = ask(api, accounts)
+
+    assert response.status_code == 200
+    assert response.json()["fallback"] is False
+
+    monkeypatch.undo()
+    assert db_session.scalars(select(ChatLog)).one().id == response.json()["id"]
+
+
+def test_the_model_is_asked_the_question_either_way(
+    api, accounts, handbook, aimed_at_north, watching
+):
+    """Guards the watcher itself.
+
+    `in_transaction == [False]` is also what an endpoint that never
+    called the model at all would produce - an empty list fails that
+    assertion, but a provider swapped out from under the test would make
+    both of the tests above vacuous in a way neither would report.
+    """
+    ask(api, accounts)
+
+    assert len(watching.in_transaction) == 1
+    assert "How much holiday do I get?" in watching.prompts[0]
 
 
 # --- the AI path never produces an error status --------------------------
@@ -474,10 +600,20 @@ def test_a_failed_recording_does_not_leave_half_a_chat(
     fails before anything is in the session, so there is nothing to undo
     and the endpoint looks correct with the rollback deleted. Failing the
     commit instead leaves a pending row that only the rollback removes.
+
+    It is the commit *that would save the chat* that fails here, not
+    simply the first one: the endpoint also commits to hand its
+    connection back before the model is asked (ON-77), and failing that
+    one would be testing a different outage.
     """
+    real_commit = db_session.commit
 
     def explode():
-        raise OperationalError("COMMIT", {}, Exception("the database went away"))
+        # `save_chat` flushes, so by the time its commit is reached the row
+        # is in the session rather than pending in `session.new`.
+        if any(isinstance(held, ChatLog) for held in db_session):
+            raise OperationalError("COMMIT", {}, Exception("the database went away"))
+        real_commit()
 
     monkeypatch.setattr(db_session, "commit", explode)
 

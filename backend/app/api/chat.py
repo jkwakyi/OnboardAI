@@ -25,6 +25,16 @@ A question that is not a question (422), a token that is not valid (401),
 and the Main Database refusing to record the chat (500). None of those is
 the AI path. The last one is the arguable case and the reasoning is in
 `ask` itself.
+
+What the request is holding while it waits
+------------------------------------------
+Steps 4 to 6 read the Main Database; step 7 waits on a model for up to
+the Gateway's contractual 20 seconds and does not touch it at all; step 9
+writes to it again. Holding one pooled connection across all three means
+a question spends almost all of its connection time not using it, against
+every other request that wants one - a login included. So the connection
+goes back to the pool at the moment retrieval is finished with it, which
+is `_ReleasesTheConnection` below.
 """
 
 from __future__ import annotations
@@ -41,13 +51,69 @@ from app.api.auth_check import current_claims
 from app.db.models import User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
-from app.services.llm.gateway import MAX_QUESTION_CHARACTERS
+from app.services.llm import get_provider
+from app.services.llm.gateway import (
+    MAX_QUESTION_CHARACTERS,
+    GatewayResult,
+    LLMGateway,
+    PromptSection,
+)
+from app.services.llm.provider import LLMProvider
 from app.services.logs import citation_rows, save_chat
 from app.services.qa import QAController
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+
+class _ReleasesTheConnection(LLMGateway):
+    """An LLM Gateway that hands the database back before it asks the model.
+
+    The QA Controller calls its Gateway at exactly one point: once
+    retrieval has returned sections and the best of them has cleared the
+    relevance threshold. That is the moment the request has finished with
+    the Main Database and starts waiting on something that may take the
+    Gateway's full 20 seconds, so it is the moment to give the connection
+    up. Ending the transaction here releases it; the chat log write after
+    the answer comes back takes a connection again, which is what step 9
+    needs and all it needs.
+
+    Why a wrapper, and why here
+    ---------------------------
+    The QA Controller has no business knowing that a connection pool
+    exists - it ranks, decides and asks - and the Retrieval Service has
+    no business ending a transaction it did not open. The endpoint is
+    where the request's session comes from, so the endpoint is where its
+    lifetime is decided, and the Controller's own `gateway` argument is
+    the seam that lets it be decided from out here without the Controller
+    being told anything.
+
+    `commit`, not `rollback`
+    ------------------------
+    Both release the connection. Retrieval only reads, so there is
+    nothing to save either way - but this session belongs to the request
+    rather than to this function, and a rollback would throw away
+    anything a caller had pending. Committing a read is the honest way to
+    say "finished with it".
+    """
+
+    def __init__(self, provider: LLMProvider, session: Session) -> None:
+        super().__init__(provider)
+        self._session = session
+
+    def answer(self, question: str, sections: list[PromptSection]) -> GatewayResult:
+        try:
+            self._session.commit()
+        except SQLAlchemyError:
+            # Nothing was pending, so nothing is lost; a rollback ends the
+            # transaction just the same and the connection still goes
+            # back. If the database really is gone, step 9 below is where
+            # this request finds out, and it already has the 500 for it -
+            # two places deciding that would be one too many.
+            logger.warning("could not end the retrieval transaction cleanly", exc_info=True)
+            self._session.rollback()
+        return super().answer(question, sections)
 
 
 class AskRequest(BaseModel):
@@ -139,10 +205,23 @@ def ask(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    # Read now, while the row is certainly loaded. The Gateway wrapper
+    # ends this session's transaction partway through the call below, and
+    # the only thing wanted from `asker` afterwards is its id.
+    asker_id = asker.id
     question = body.question.strip()
-    answer = QAController().ask(question, session)
 
-    # Step 9. Saved before the answer goes back, and inside the request
+    # Steps 3 to 8. The session goes in because retrieval reads the
+    # sections out of it (steps 4 to 6); the Gateway wrapper gives the
+    # connection back before step 7 waits on the model.
+    controller = QAController(gateway=_ReleasesTheConnection(get_provider(), session))
+    answer = controller.ask(question, session)
+
+    # Step 9. On a connection taken fresh from the pool: the one retrieval
+    # used went back before the model was asked, and this first statement
+    # begins a new transaction on a new one.
+    #
+    # Saved before the answer goes back, and inside the request
     # rather than after it, because the response carries the row's id and
     # an id for a row that does not exist is worse than no id: the Chat
     # Page would offer "Send to HR" on a fallback and the escalation would
@@ -157,7 +236,7 @@ def ask(
     try:
         chat_log = save_chat(
             session,
-            user_id=asker.id,
+            user_id=asker_id,
             question=question,
             answer=answer.answer,
             citations=answer.citations,
@@ -166,7 +245,7 @@ def ask(
         session.commit()
     except SQLAlchemyError:
         session.rollback()
-        logger.exception("could not record the chat for user %s", asker.id)
+        logger.exception("could not record the chat for user %s", asker_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="The answer could not be recorded. Please try again.",
@@ -174,7 +253,7 @@ def ask(
 
     logger.info(
         "answered a question for user %s: fallback=%s, best score %s, %d section(s) retrieved",
-        asker.id,
+        asker_id,
         answer.fallback,
         f"{answer.best_score:.3f}" if answer.best_score is not None else "none",
         answer.retrieved,

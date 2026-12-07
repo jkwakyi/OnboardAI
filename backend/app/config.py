@@ -4,8 +4,10 @@ Every value here comes from the environment or a local .env file. Nothing
 secret is ever hard-coded or committed; .env.example documents the shape.
 """
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,6 +19,31 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # the LLM package reads this module, so importing it back would close the
 # loop. `test_config.py` asserts this copy still matches the Gateway's.
 GATEWAY_TIMEOUT_SECONDS = 20.0
+
+
+def is_loopback(host: str) -> bool:
+    """True if `host` names this machine's loopback interface.
+
+    The numeric cases go to `ipaddress`, which covers the whole of
+    127.0.0.0/8 and `::1` rather than only the two spellings people
+    write by hand. The one name is RFC 6761's: it reserves `localhost`,
+    and every name under it, for the loopback interface.
+
+    A name that is not `localhost` is not resolved to find out where it
+    points. Resolution depends on whatever DNS answers at the time, so a
+    check that trusted it would pass on the machine that configured a
+    name to 127.0.0.1 and refuse everywhere else - and the thing being
+    decided here is whether a prompt may travel in clear text.
+    """
+    name = host.strip().strip("[]").rstrip(".").lower()
+    if not name:
+        return False
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
 
 
 class Settings(BaseSettings):
@@ -34,6 +61,22 @@ class Settings(BaseSettings):
     # Main Database (PostgreSQL): users, documents, sections, chat logs,
     # feedback, escalations.
     database_url: str = "postgresql+psycopg://onboardai:onboardai@localhost:5432/onboardai"
+
+    # The Main Database connection pool, sized here rather than left to
+    # SQLAlchemy's default, so the number is written next to the thing it
+    # bounds. Every endpoint shares this pool: a request that holds a
+    # connection while it waits on something slow is holding it against
+    # every other request, logins included, so how many there are and how
+    # long each is held are the same question. ON-77 is the other half -
+    # the ask endpoint gives its connection back before the model is asked.
+    #
+    # Ten plus five, matching SQLAlchemy's own ten under load, is a
+    # starting point rather than a measurement: nothing here has been load
+    # tested. It is an explicit starting point, which is the difference
+    # that matters - a default nobody chose cannot be tuned, because
+    # nobody knows it is there.
+    db_pool_size: int = 10
+    db_max_overflow: int = 5
 
     # Vector Database (ChromaDB): section embeddings.
     chroma_host: str = "localhost"
@@ -208,6 +251,45 @@ class Settings(BaseSettings):
         """A batch of nothing would send no sections and report success."""
         if value < 1:
             raise ValueError("EMBEDDING_BATCH_SIZE must be at least 1")
+        return value
+
+    @field_validator("llm_api_url")
+    @classmethod
+    def _llm_api_url_must_not_send_the_prompt_in_clear_text(cls, value: str) -> str:
+        """Off this machine, the prompt needs HTTPS.
+
+        The Real LLM Client has no HTTPS requirement of its own and that
+        is deliberate: the shipped default is Ollama on the loopback
+        address, where there is no network to encrypt and the prompt
+        never leaves the machine. Point the same setting at another host
+        and the prompt goes with it - and the prompt is not the
+        employee's question, it is up to five whole approved handbook
+        sections, which is to say HR's documents, readable by anything
+        between here and there.
+
+        So the rule is about the destination rather than the scheme.
+        Loopback over plain http is the shipped default and stays
+        allowed; anywhere else over plain http is refused here, at
+        startup, rather than found out afterwards. A scheme that is
+        neither http nor https is left alone: the client raises on one
+        and there is nothing to decide about a prompt that is never sent.
+        """
+        parts = urlsplit(value.strip())
+        if not parts.scheme or not parts.hostname:
+            raise ValueError(
+                f"LLM_API_URL is {value!r}, which is not a URL that can be "
+                f"dialled: it needs a scheme and a host, as in the shipped "
+                f"default http://127.0.0.1:11434/api/generate"
+            )
+        if parts.scheme == "http" and not is_loopback(parts.hostname):
+            raise ValueError(
+                f"LLM_API_URL is {value!r}, which would send the prompt - the "
+                f"retrieved handbook sections, not just the question - to "
+                f"{parts.hostname} in clear text. Either use https:// for a "
+                f"model on another host, or leave LLM_API_URL at the shipped "
+                f"default http://127.0.0.1:11434/api/generate, where the "
+                f"prompt never leaves this machine."
+            )
         return value
 
     @field_validator("llm_timeout_seconds")
