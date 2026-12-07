@@ -61,9 +61,19 @@ TIMEOUT_SECONDS = 20.0
 # call for "a message directing the employee to HR" and the QA Controller
 # (ON-46) needs the same words for the below-threshold case, so it lives
 # here and is imported rather than written twice.
+#
+# It directs the employee to HR and promises nothing further (ON-76). The
+# second sentence used to read "Please send the question to HR and someone
+# will reply to you here", which was a promise the system cannot keep: HR
+# reading an escalation is ON-21 and an employee seeing the reply in the
+# chat page is ON-22. Until both exist, "here" is nowhere, and the Chat
+# Page prints this sentence directly above the Send to HR button - so the
+# employee read a promise of a reply on the one turn where escalation
+# happens. Saying less is the only honest option while the reply path is
+# unbuilt; when ON-22 lands, this sentence can say where a reply appears.
 HR_FALLBACK_MESSAGE = (
     "I could not find an answer to that in the approved HR documents. "
-    "Please send the question to HR and someone will reply to you here."
+    "You can send this question to HR."
 )
 
 # How a section is labelled in the prompt. The id is what a citation has to
