@@ -72,6 +72,49 @@ HR_FALLBACK_MESSAGE = (
 # marker, which is how it cites the sections it was actually given.
 SECTION_MARKER = "[section:{section_id}] {heading}"
 
+
+def _label_reader(template: str, **fields: str) -> re.Pattern[str]:
+    """A regex that reads back a label written with `template` (ON-78).
+
+    So the format has one spelling and not two. The Mock LLM used to carry
+    its own regex for the section label, and two independent spellings of
+    one format means that changing either one leaves the mock finding no
+    labels: it cites nothing, every mock answer becomes a fallback, and
+    that reads as a model problem rather than as the one-character edit it
+    was. The mock imports this instead.
+
+    The literal parts of the template are matched literally and the named
+    fields by the patterns given, except that whitespace is matched
+    forgivingly - a section with an empty heading leaves the label as
+    "[section:9]" with nothing after it, and that is still a label.
+
+    A field the template does not carry raises here, at import, rather
+    than giving back a pattern that quietly matches nothing. Quietly
+    matching nothing is the failure this exists to prevent.
+    """
+    pattern = "".join(
+        r"[ \t]*" if piece.isspace() else re.escape(piece)
+        for piece in re.split(r"([ \t]+)", template)
+    )
+    for name, group in fields.items():
+        placeholder = re.escape("{" + name + "}")
+        if placeholder not in pattern:
+            raise ValueError(f"the label format {template!r} has no {{{name}}} field")
+        pattern = pattern.replace(placeholder, group)
+    return re.compile(pattern)
+
+
+# And how one is read back: derived from the marker above, never written
+# out a second time (ON-78). The heading is whatever follows on the *same
+# line* - as `(?P<heading>.+)` it swallowed the newline and captured the
+# section's first line of body text as its title, which is how a citation
+# ends up titled with the middle of a sentence.
+SECTION_LABEL = _label_reader(
+    SECTION_MARKER,
+    section_id=r"(?P<section_id>\d+)",
+    heading=r"(?P<heading>[^\n]*)",
+)
+
 # And where it ends (ON-71). A start marker on its own leaves a section
 # open-ended, so text in an uploaded document can read as though the
 # section finished and the instructions resumed. Closing each section
@@ -324,9 +367,28 @@ def reads_as_a_refusal(answer: str) -> bool:
     return _REFUSAL.fullmatch(answer.strip()) is not None
 
 
-def hr_fallback(reason: str) -> GatewayResult:
-    """The HR fallback, with a note of what caused it."""
-    logger.warning("returning the HR fallback: %s", reason)
+def hr_fallback(reason: str, *, expected: bool = False) -> GatewayResult:
+    """The HR fallback, with a note of what caused it.
+
+    `expected` is the severity, and it is a parameter rather than a level
+    because the caller is the only thing that knows which kind of fallback
+    this is (ON-78). Every fallback used to be a warning, the handbook not
+    covering a question included - and a warning that fires in normal
+    operation is a warning nobody reads, which costs the ones that matter:
+    a timeout, a provider error, output that failed the JSON check, a
+    citation the model invented. Those stay warnings. The sections not
+    covering the question is this system working as designed, so it goes
+    at information level.
+
+    The reason is in the log either way. It is what ON-24's measurements
+    and anybody reading the log have to count, and dropping it from the
+    quieter line would make the expected case invisible rather than quiet.
+    """
+    logger.log(
+        logging.INFO if expected else logging.WARNING,
+        "returning the HR fallback: %s",
+        reason,
+    )
     return GatewayResult(answer=HR_FALLBACK_MESSAGE, citations=[], fallback=True, reason=reason)
 
 
@@ -515,15 +577,15 @@ class LLMGateway:
             # What the instructions ask for when the sections do not cover
             # the question. Not a fault, and not an answer either: the
             # employee is sent to HR with the Send to HR button, which is
-            # what ON-72 is about.
-            return hr_fallback(NOT_COVERED_REASON)
+            # what ON-72 is about. Hence `expected` - see `hr_fallback`.
+            return hr_fallback(NOT_COVERED_REASON, expected=True)
 
         if reads_as_a_refusal(answer):
             # The same thing, explained in prose by a model that did not
             # do as it was told. Checked before the citations, because a
             # refusal that cites a real section is the case ON-72 found:
             # it read as a good answer, and closed the route to a human.
-            return hr_fallback(NOT_COVERED_REASON)
+            return hr_fallback(NOT_COVERED_REASON, expected=True)
 
         raw_citations = parsed.get("citations")
         if not isinstance(raw_citations, list):
@@ -588,6 +650,12 @@ class LLMGateway:
             # relevance threshold. Reaching here with nothing retrieved
             # means that did not happen, and asking a model to answer from
             # no material is how an invented policy gets written.
+            #
+            # So this one stays a warning (ON-78). "Nothing was retrieved"
+            # is an expected fallback where the Controller decides it, and
+            # it logs it at information level there; by the time it reaches
+            # the Gateway the same fact means a caller skipped a check it
+            # owns, which is somebody's to fix.
             return hr_fallback("there were no retrieved sections to answer from")
 
         prompt = self.build_prompt(question, sections)
@@ -621,6 +689,7 @@ __all__ = [
     "QUESTION_HEADER",
     "SECTIONS_HEADER",
     "SECTION_END_MARKER",
+    "SECTION_LABEL",
     "SECTION_MARKER",
     "TIMEOUT_SECONDS",
     "TRUNCATION_NOTE",

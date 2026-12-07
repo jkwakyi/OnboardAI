@@ -17,18 +17,22 @@ import time
 
 import pytest
 
+from app.services.llm import mock as mock_module
 from app.services.llm.gateway import (
     HR_FALLBACK_MESSAGE,
     MAX_PROMPT_CHARACTERS,
     MAX_QUESTION_CHARACTERS,
     MAX_SECTION_CHARACTERS,
     NOT_COVERED_REASON,
+    SECTION_LABEL,
+    SECTION_MARKER,
     SECTIONS_HEADER,
     TIMEOUT_SECONDS,
     TRUNCATION_NOTE,
     GatewayResult,
     LLMGateway,
     PromptSection,
+    _label_reader,
 )
 from app.services.llm.mock import MockLLM
 from app.services.llm.provider import LLMProvider
@@ -772,6 +776,90 @@ def test_malformed_output_is_not_reported_as_the_sections_not_covering_it():
         assert result.reason == "the output carried no answer", payload
 
 
+# --- what a warning in the log means (ON-78) --------------------------
+#
+# Every fallback used to be logged at warning, the expected ones included.
+# A warning that fires in normal operation is one nobody reads, and what
+# that costs is the warnings that matter: a timeout, a provider error,
+# invalid JSON, a citation the model invented.
+
+GATEWAY_LOGGER = "app.services.llm.gateway"
+
+
+def fallback_records(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == GATEWAY_LOGGER and "HR fallback" in record.getMessage()
+    ]
+
+
+def test_the_sections_not_covering_the_question_is_logged_as_normal_operation(caplog):
+    with caplog.at_level(logging.INFO, logger=GATEWAY_LOGGER):
+        result = gateway(answering({"answer": "", "citations": []})).answer(QUESTION, SECTIONS)
+
+    records = fallback_records(caplog)
+
+    assert [record.levelno for record in records] == [logging.INFO]
+    # Quieter, not silent: the reason is what ON-24's measurements count.
+    assert NOT_COVERED_REASON in records[0].getMessage()
+    assert result.reason == NOT_COVERED_REASON
+
+
+def test_a_prose_refusal_is_logged_as_normal_operation_too(caplog):
+    """Same cause, so the same level. Two call sites, which is why both are
+    pinned - one of them passing `expected` and the other forgetting is
+    exactly how this drifts back."""
+    refusing = answering(
+        {
+            "answer": "The provided sections do not contain information about dental cover.",
+            "citations": [{"section_id": 11}],
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger=GATEWAY_LOGGER):
+        gateway(refusing).answer(QUESTION, SECTIONS)
+
+    assert [record.levelno for record in fallback_records(caplog)] == [logging.INFO]
+
+
+@pytest.mark.parametrize(
+    ("cause", "provider"),
+    [
+        ("a provider error", MockLLM(fail_with="the provider is down")),
+        ("a timeout", MockLLM(delay_seconds=0.3)),
+        ("output that is not JSON", MockLLM(raw_response="I'm afraid I can't do that.")),
+        ("output that is not an object", MockLLM(raw_response="[]")),
+        ("no answer field", answering({"citations": [{"section_id": 11}]})),
+        ("an answer that is not a string", answering({"answer": 42})),
+        ("citations that are not a list", answering({"answer": "30 days.", "citations": "11"})),
+        (
+            "a citation the model invented",
+            answering({"answer": "30 days.", "citations": [{"section_id": 9999}]}),
+        ),
+    ],
+)
+def test_a_fault_is_logged_as_a_warning(caplog, cause, provider):
+    with caplog.at_level(logging.INFO, logger=GATEWAY_LOGGER):
+        result = gateway(provider, timeout_seconds=0.05).answer(QUESTION, SECTIONS)
+
+    records = fallback_records(caplog)
+
+    assert result.fallback is True
+    assert [record.levelno for record in records] == [logging.WARNING], cause
+    assert result.reason in records[0].getMessage()
+
+
+def test_reaching_the_gateway_with_nothing_retrieved_is_a_warning(caplog):
+    """The QA Controller logs "nothing was retrieved" at information level,
+    because there it is a decision. Here it means a caller skipped a check
+    it owns, and that is somebody's to fix."""
+    with caplog.at_level(logging.INFO, logger=GATEWAY_LOGGER):
+        gateway(MockLLM()).answer(QUESTION, [])
+
+    assert [record.levelno for record in fallback_records(caplog)] == [logging.WARNING]
+
+
 # --- the fallback itself ----------------------------------------------
 
 
@@ -835,6 +923,48 @@ def test_the_gateway_never_raises_whatever_the_provider_does():
 
 
 # --- the mock and the gateway agree on the marker ---------------------
+#
+# They agree by construction now (ON-78): the Gateway writes the label from
+# SECTION_MARKER and reads it back with SECTION_LABEL, which is derived from
+# that same template, and the Mock LLM imports the derived one. Before this
+# the mock held a second, independent regex spelling of the format - change
+# either spelling and the mock finds no labels, cites nothing, and turns
+# every mock answer into a fallback, which reads as a model problem.
+
+
+def test_the_label_the_gateway_writes_is_the_label_it_reads():
+    """The round trip. This is what fails if the reader is ever written out
+    by hand again instead of derived from the template."""
+    label = SECTION_MARKER.format(section_id=11, heading="5.1 ELIGIBILITY AND ENROLMENT")
+
+    found = SECTION_LABEL.fullmatch(label)
+
+    assert found is not None, label
+    assert found.group("section_id") == "11"
+    assert found.group("heading") == "5.1 ELIGIBILITY AND ENROLMENT"
+
+
+def test_the_mock_reads_the_gateways_own_label_and_keeps_no_copy_of_it():
+    """One spelling of the format, not two. Re-introducing a local regex in
+    the mock would have to rebind this name, and that breaks here."""
+    assert mock_module.SECTION_LABEL is SECTION_LABEL
+
+
+def test_the_reader_follows_the_template_rather_than_a_remembered_format():
+    """The drift test proper: change how a label is written and the reader
+    changes with it, without anybody editing a regex."""
+    moved = _label_reader("<<{section_id}|{heading}>>", section_id=r"(\d+)", heading=r"([^\n]*)")
+
+    assert moved.fullmatch("<<11|5.1 ELIGIBILITY>>").groups() == ("11", "5.1 ELIGIBILITY")
+    assert moved.fullmatch("[section:11] 5.1 ELIGIBILITY") is None
+    assert SECTION_LABEL.fullmatch("<<11|5.1 ELIGIBILITY>>") is None
+
+
+def test_a_template_missing_a_field_raises_rather_than_matching_nothing():
+    """A pattern that quietly matches nothing is the failure this replaces,
+    so the derivation refuses at import rather than at a citation."""
+    with pytest.raises(ValueError, match="no {heading} field"):
+        _label_reader("[section:{section_id}]", section_id=r"(\d+)", heading=r"([^\n]*)")
 
 
 def test_the_mock_can_read_the_markers_the_gateway_writes():
