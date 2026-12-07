@@ -3,6 +3,43 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      Content Security Policy (ON-79).
+
+      It lives in this tag rather than in a response header because the
+      frontend is a static bundle: whatever hosts `dist/` serves it, and the
+      backend serves only `/api`. A header would have to be configured again
+      on every host; this travels with the file that is served.
+
+      It lists what the built page is seen to need and nothing else: the
+      bundle in `dist/` is one module script and one stylesheet from this
+      page's own origin, with no `url()`, `data:`, `blob:`, worker or frame
+      reference in either - so `default-src` is `'none'`. That was read off
+      a build, not assumed; it is also what makes the policy brittle in the
+      right direction, since adding a font or an image means adding it here.
+
+      `connect-src` names the backend as well as `'self'` because the API is
+      a different origin: Vite serves the page on 5173 and FastAPI answers on
+      8000. The origin written here is the default in `.env.example`, and
+      `vite.config.ts` rewrites it from `VITE_API_BASE_URL` for both `vite
+      build` and `vite dev`, so a backend on another port is not blocked by
+      the policy in either mode.
+
+      Two limits of a meta tag, both worth knowing before trusting it:
+      `frame-ancestors` and violation reporting are ignored here, so framing
+      protection and reports need a response header from whatever host serves
+      `dist/`.
+
+      `vite dev` serves this same policy with three holes in it - inline
+      script, inline style, and a worker from a blob. `vite.config.ts` lists
+      them and says what each is for. What ships is what is written here.
+
+      Deleting this tag, commenting it out, or dropping a directive from it
+      fails `vite build` and `vite dev` (`vite.config.ts`), and
+      `src/contentSecurityPolicy.test.ts` asserts the policy on the element
+      the build emits.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' http://localhost:8000; img-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'" />
     <title>OnboardAI</title>
   </head>
   <body>
