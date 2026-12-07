@@ -84,13 +84,39 @@ function servedBy(
   return transform.handler(html)
 }
 
-/** `index.html` as `vite build` emits it, without writing anything. */
-async function builtPage(): Promise<string> {
+/**
+ * `index.html` as `vite build` emits it, without writing anything.
+ *
+ * `apiBaseUrl` is put into the environment the build reads, and removed
+ * again afterwards. `envFile: false` alone does NOT isolate this: it stops
+ * Vite reading the `.env` file, but Vite still folds `VITE_`-prefixed
+ * entries of `process.env` into `config.env`, which is where the plugin
+ * reads the origin from. Without setting it here the test was decided by
+ * whatever `VITE_API_BASE_URL` the machine happened to have, and passed
+ * only because this repository's `.env` names the same origin that
+ * `index.html` hardcodes.
+ */
+async function builtPage(apiBaseUrl?: string): Promise<string> {
+  const before = process.env.VITE_API_BASE_URL
+  if (apiBaseUrl === undefined) {
+    delete process.env.VITE_API_BASE_URL
+  } else {
+    process.env.VITE_API_BASE_URL = apiBaseUrl
+  }
+  try {
+    return await emitIndexHtml()
+  } finally {
+    if (before === undefined) {
+      delete process.env.VITE_API_BASE_URL
+    } else {
+      process.env.VITE_API_BASE_URL = before
+    }
+  }
+}
+
+async function emitIndexHtml(): Promise<string> {
   const output = await build({
     root: FRONTEND,
-    // Nothing here depends on the machine's own .env: whatever the
-    // repository's VITE_API_BASE_URL says, it must not decide whether this
-    // passes.
     envFile: false,
     logLevel: 'silent',
     build: { write: false },
@@ -130,6 +156,19 @@ describe('the page vite build emits', () => {
 
   it('keeps the API origin index.html names when no build env overrides it', async () => {
     expect(servedPolicy(await builtPage())).toContain("connect-src 'self' http://localhost:8000")
+  }, 120_000)
+
+  it('rewrites connect-src to the configured API origin', async () => {
+    // The one assertion here that only the plugin can satisfy, and the
+    // reason it is worth a 120-second build: every other check in this
+    // file passes on index.html's own static text, so taking
+    // `contentSecurityPolicy()` out of the plugins array left the whole
+    // suite green. The origin below is deliberately not the one
+    // index.html hardcodes, so the rewrite has to have happened.
+    const policy = servedPolicy(await builtPage('http://api.example:9443/api'))
+
+    expect(policy).toContain("connect-src 'self' http://api.example:9443")
+    expect(policy).not.toContain('http://localhost:8000')
   }, 120_000)
 })
 
