@@ -1,5 +1,8 @@
 """The application builds and exposes only what the contracts define."""
 
+import re
+from pathlib import Path
+
 from fastapi.routing import APIRoute
 
 from app.api import auth, chat, documents, escalations
@@ -168,3 +171,76 @@ def test_no_origin_is_a_wildcard():
     from app.config import Settings
 
     assert "*" not in Settings().allowed_origins
+
+
+# --- the page has a Content Security Policy (ON-79) --------------------
+#
+# The policy itself is a meta tag in frontend/index.html, because the
+# frontend is a static bundle and this backend serves only /api: a response
+# header from here would never reach the page. The only HTML FastAPI serves
+# is its own /docs, which loads Swagger UI from a third-party CDN, so a
+# policy tight enough to be worth having would break it and one loose enough
+# to allow it would permit what it exists to prevent.
+#
+# Which leaves the question of what stops the tag quietly going away. Two
+# things do: `vite build` fails without it (vite.config.ts), and these,
+# which run in the backend job on a machine with no Node on it at all. They
+# live here rather than beside the page because a frontend check needs the
+# frontend to be installed; these need a file on disk.
+
+FRONTEND_INDEX = Path(__file__).resolve().parents[2] / "frontend" / "index.html"
+
+POLICY_TAG = re.compile(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)" />')
+
+# Each one, absent, widens the policy: without default-src everything
+# unlisted is allowed again, and without the others a page can be rebased,
+# made to post somewhere else, or made to load a plugin.
+REQUIRED_DIRECTIVES = (
+    "default-src",
+    "script-src",
+    "style-src",
+    "connect-src",
+    "img-src",
+    "font-src",
+    "base-uri",
+    "form-action",
+    "object-src",
+)
+
+
+def _served_policy() -> str:
+    """The policy the built page carries, read off the source of that page."""
+    found = POLICY_TAG.search(FRONTEND_INDEX.read_text(encoding="utf-8"))
+    assert found is not None, (
+        f"{FRONTEND_INDEX.name} carries no Content Security Policy meta tag, "
+        "so the built page constrains nothing it loads or talks to (ON-79)."
+    )
+    return found.group(1)
+
+
+def test_the_page_ships_a_content_security_policy():
+    assert "default-src" in _served_policy()
+
+
+def test_the_policy_keeps_every_directive_it_needs():
+    policy = _served_policy()
+
+    missing = [name for name in REQUIRED_DIRECTIVES if f"{name} " not in policy]
+
+    assert missing == [], f"the Content Security Policy has lost {', '.join(missing)}"
+
+
+def test_the_policy_allows_no_inline_code_and_no_wildcard_source():
+    """The directives being present is not the point; what they allow is.
+
+    'unsafe-inline' in script-src is the one that matters most: it is both
+    the usual way a policy gets "fixed" and the thing that makes the policy
+    stop defending against injected script.
+    """
+    policy = _served_policy()
+
+    assert "unsafe-inline" not in policy
+    assert "unsafe-eval" not in policy
+    # A bare * as a source expression. 'none' and 'self' are quoted, so a
+    # lone asterisk between separators is a wildcard and nothing else.
+    assert re.search(r"[ ;]\*([ ;]|$)", policy) is None

@@ -3,6 +3,36 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      Content Security Policy (ON-79).
+
+      It lives in this tag rather than in a response header because the
+      frontend is a static bundle: whatever hosts `dist/` serves it, and the
+      backend serves only `/api`. A header would have to be configured again
+      on every host; this travels with the file that is served.
+
+      It is as tight as this app actually runs under, which was measured
+      rather than assumed. The built page loads one module script and one
+      stylesheet, both from its own origin, and the bundle references no
+      font, image, frame, worker or `data:`/`blob:` URL - so `default-src`
+      is `'none'` and only what the page really fetches is listed.
+
+      `connect-src` names the backend as well as `'self'` because the API is
+      a different origin: Vite serves the page on 5173 and FastAPI answers on
+      8000. The origin written here is the default in `.env.example`;
+      `vite.config.ts` rewrites it from `VITE_API_BASE_URL` when a build is
+      pointed somewhere else, and fails the build if this tag is missing.
+
+      Two limits of a meta tag, both worth knowing before trusting it:
+      `frame-ancestors` and violation reporting are ignored here, so framing
+      protection and reports need a response header from whatever host serves
+      `dist/`.
+
+      `vite dev` serves this same policy with two holes in it - inline script
+      and inline style, which the dev server itself needs. `vite.config.ts`
+      says which and why. What ships is what is written here.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' http://localhost:8000; img-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'" />
     <title>OnboardAI</title>
   </head>
   <body>
