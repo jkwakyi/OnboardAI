@@ -308,49 +308,87 @@ NOT_COVERED_REASON = "the sections did not cover the question, by the model's ow
 # denied the Send to HR button, so the one route to a human closed exactly
 # when it was needed.
 #
-# Narrow on purpose. A loose phrase match would turn legitimate answers
-# into fallbacks, so this one matches the WHOLE answer or nothing: the
-# object of the verb may not run past a comma, a semicolon or a second
-# sentence, and the only sentence allowed after the refusal is a referral
-# to HR. "The sections do not cover dental cover, but section 5.1 gives
-# you 30 days to enrol in the medical plan" is a real answer and does not
-# match, because of the comma.
+# WHAT IT MATCHES: a whole answer whose subject is the excerpt set the
+# model was handed - "section", "sections", "excerpt", "excerpts" - saying
+# that set does not contain something. That is the one thing that
+# separates a refusal from an answer. A refusal talks about the excerpts
+# it was given; a real answer talks about the policy.
 #
-# What the determiners and the two adjective slots are for, measured on
-# 7 December 2026: without them "These sections do not contain the
-# answer", "This handbook does not cover sabbatical leave" and "The
-# sections provided do not cover this" all read as answers, and those are
-# the first wordings a model reaches for. They widen the subject of the
-# sentence and not the claim, so they add no false positive: the subject
-# still has to be one of the words below, which an answer about an
-# employee's own question is not.
+# The subject list used to be wider, and the wider list destroyed real
+# answers. Measured on 7 December 2026 through `LLMGateway.answer` with a
+# real handbook section (section 42, "3.4 OVERTIME"): with "policy",
+# "policies", "handbook", "document", "documents", "text" and
+# "information" in the list and "have" among the verbs, all seven of
+# these cited answers came back as the HR fallback -
+#
+#     The policy does not provide overtime pay for exempt employees.
+#     The documents do not have to be signed in person.
+#     The policy does not cover dependants over the age of 26.
+#     The handbook does not have a dress code for remote staff.
+#     The sections do not cover this but you have 30 days to enrol.
+#     The policy does not include employees involved in the hiring decision.
+#     The handbook does not provide for unclaimed months to be carried over.
+#
+# - and the first of them is the product working correctly: a true, cited,
+# one-sentence answer, replaced by "I could not find an answer to that in
+# the approved HR documents" with the citation thrown away.
+#
+# Six of the seven are the subject list and the verb "have": those words
+# are the words a real HR answer uses, "cover" in the insurance sense is
+# this handbook's own usage throughout
+# data/handbook/txt/05-benefits-and-wellbeing.txt, and "do not have to"
+# means "is not required to", which is the opposite of a refusal. Putting
+# those two back turns exactly six of these red, measured the same day.
+# The seventh - the one with "but" in it - needs the clause rule in the
+# next paragraph as well, and putting only that back turns only it red.
+# All seven are regression tests in test_llm_gateway.py, asserted end to
+# end through `answer` rather than against this pattern.
+#
+# It matches the WHOLE answer or nothing, which is the rest of the
+# narrowness: the object of the verb may not run past a comma, a
+# semicolon or a second sentence, and it may not run into a word that
+# starts a new clause - "but", "however", "and", "so" and the rest of the
+# list below. Both halves are needed. "The sections do not cover dental
+# cover, but section 5.1 gives you 30 days to enrol" is stopped by the
+# comma; "The sections do not cover this but you have 30 days to enrol"
+# has no comma and is stopped by "but". The only sentence allowed after
+# the refusal is a referral to HR.
 #
 # Checked against the real handbook rather than against invented
-# examples, which is the only check that counts here: of the 32 sentences
-# in data/handbook/txt that carry a negation (7 December 2026, eight
-# files, 62 sections), none reads as a refusal - including "It does not
-# cover sickness, which is dealt with in section 4.3" and "Unused sick
-# days do not carry over", which are the two closest. Re-run that check
-# if this pattern is widened again.
+# examples, which is the only check that counts here: of the 299 sentences
+# in the eight files of data/handbook/txt, 43 carry a negation and none of
+# the 43 reads as a refusal (measured 7 December 2026 by splitting those
+# files on sentence punctuation and running this pattern over each
+# sentence). The two closest are "It does not cover sickness, which is
+# dealt with in section 4.3" and "Unused sick days do not carry over".
+# Re-run that check if this pattern is ever widened.
 #
-# Deliberately incomplete, and that is the right trade. A model that
-# refuses in wording nobody listed here still gets through - "I could not
+# Deliberately incomplete, and that is the right trade. This catches
+# fewer refusals than the wider list did, and the ones it now lets
+# through are named and tested in test_llm_gateway.py: "Unfortunately the
+# handbook does not address this" and "The policy does not specify a
+# figure for this" both reach the employee as answers, as do "I could not
 # find this in the sections" and "There is no information about dental
-# cover in the sections" are both misses - and the instruction change
-# above is what makes that rare. Going wider is the worse mistake: a
-# false positive sends an employee to HR, which is this system's own safe
-# default, while being too eager would silence answers the handbook
-# really does give.
+# cover in the sections", which no version of this caught. A miss needs
+# the model to disobey an explicit instruction and costs one answer that
+# says to ask HR without offering the button. A false positive destroys an
+# answer the handbook really gives, every time that wording comes up. So
+# erring toward letting a refusal through is the correct direction, and
+# the instruction change above - not this pattern - is the control.
 _REFUSAL = re.compile(
     r"(?:i(?:'m| am) sorry[,.]?\s*)?"
     r"(?:unfortunately[,.]?\s*)?"
     r"(?:(?:the|this|these|those)\s+)?"
-    r"(?:provided|given|numbered|approved|retrieved|above|following)?\s*"
-    r"(?:sections?|documents?|handbook|policy|policies|excerpts?|text|information)"
+    r"(?:provided|given|numbered|retrieved|above|following)?\s*"
+    r"(?:sections?|excerpts?)"
     r"(?:\s+(?:provided|given|above|below|retrieved|supplied))?"
     r"\s+(?:do|does)\s+not\s+"
-    r"(?:contain|cover|include|mention|address|provide|specify|state|say|discuss|have|answer)"
-    r"(?:\s+[^.;:,!?]{0,120})?\s*\.?"
+    r"(?:contain|cover|include|mention|address|provide|specify|state|say|discuss|answer)"
+    # The object: up to twenty words, none of which opens a new clause and
+    # none of which carries punctuation that ends one.
+    r"(?:\s+(?!(?:but|however|although|though|yet|whereas|while|and|or|so|because|since)\b)"
+    r"[^\s.;:,!?]+){0,20}"
+    r"\s*\.?"
     r"(?:\s*(?:please\s+)?"
     r"(?:contact|ask|reach\s+out\s+to|speak\s+to|check\s+with|consult)\s+"
     r"(?:your\s+)?hr[^.;:!?]{0,60}\.?)?",
@@ -361,8 +399,11 @@ _REFUSAL = re.compile(
 def reads_as_a_refusal(answer: str) -> bool:
     """Is this answer nothing but "the sections do not cover it"?
 
-    `fullmatch`, not `search`, and that is the narrowness: the refusal has
-    to be the entire answer. See `_REFUSAL` for why.
+    Best effort, and biased toward answering: it reads the wordings listed
+    in `_REFUSAL` and no others, so a model that declines in some other
+    phrasing gets through. `fullmatch`, not `search`, and that is the rest
+    of the narrowness - the refusal has to be the entire answer. See
+    `_REFUSAL` for what that trade costs and why it is the right one.
     """
     return _REFUSAL.fullmatch(answer.strip()) is not None
 
@@ -582,9 +623,11 @@ class LLMGateway:
 
         if reads_as_a_refusal(answer):
             # The same thing, explained in prose by a model that did not
-            # do as it was told. Checked before the citations, because a
-            # refusal that cites a real section is the case ON-72 found:
-            # it read as a good answer, and closed the route to a human.
+            # do as it was told - in one of the wordings `_REFUSAL` knows,
+            # which is some of them and not all. Checked before the
+            # citations, because a refusal that cites a real section is
+            # the case ON-72 found: it read as a good answer, and closed
+            # the route to a human.
             return hr_fallback(NOT_COVERED_REASON, expected=True)
 
         raw_citations = parsed.get("citations")

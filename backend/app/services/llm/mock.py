@@ -24,10 +24,14 @@ decide, and each is in one place so that is cheap to correct:
 * How a retrieved section is labelled inside the prompt, which is what lets
   this mock cite the sections it was actually given rather than inventing
   titles. This file used to carry its own regex for that format; it now
-  imports `SECTION_LABEL` from the Gateway, which writes the labels, so
-  there is one spelling of the format and not two (ON-78). If ON-45 builds
-  prompts a different way, the mock simply finds no labels and cites
-  nothing, which is still valid output rather than a crash.
+  reads `gateway.SECTION_LABEL`, which the Gateway derives from the same
+  template it writes the labels with, so there is one spelling of the
+  format and not two (ON-78). Looked up on the module at the moment a
+  prompt is parsed rather than bound here at import, so the mock follows
+  the Gateway's current format instead of a snapshot of it - which is also
+  what makes the drift test in test_llm_gateway.py able to fail. If ON-45
+  builds prompts a different way, the mock simply finds no labels and
+  cites nothing, which is still valid output rather than a crash.
 """
 
 from __future__ import annotations
@@ -36,7 +40,7 @@ import json
 import logging
 import time
 
-from app.services.llm.gateway import SECTION_LABEL
+from app.services.llm import gateway
 from app.services.llm.provider import LLMError, LLMProvider
 
 logger = logging.getLogger(__name__)
@@ -111,9 +115,14 @@ class MockLLM(LLMProvider):
         Citing what it was given rather than inventing a title is the
         difference between a mock the frontend can build a citation chip
         against and one that makes every answer look broken.
+
+        The reader comes off the gateway module here, not off a name bound
+        at import: this file holds no spelling of the label format of its
+        own, and reaching for it through the module is what keeps that
+        true under test (ON-78).
         """
         citations: list[dict[str, str | int]] = []
-        for match in SECTION_LABEL.finditer(prompt):
+        for match in gateway.SECTION_LABEL.finditer(prompt):
             section_id = match.group("section_id")
             heading = (match.group("heading") or "").strip()
             citations.append(

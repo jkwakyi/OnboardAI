@@ -17,7 +17,7 @@ import time
 
 import pytest
 
-from app.services.llm import mock as mock_module
+from app.services.llm import gateway as gateway_module
 from app.services.llm.gateway import (
     HR_FALLBACK_MESSAGE,
     MAX_PROMPT_CHARACTERS,
@@ -132,11 +132,27 @@ def test_an_enormous_question_is_cut_down():
 #
 # The splitter bounds a section to 1500 characters but passes an over-long
 # paragraph through whole, so a document with no blank line in it arrives
-# as one section the size of the document. Measured on 7 December 2026: a
-# 117,000-character document comes out as a single 116,999-character
-# section, and five of those built a 585,625-character prompt - about
-# 146,000 tokens, more than three times qwen3:8b's 40,960-token context,
-# so the employee got the HR fallback for a question the handbook answers.
+# as one section the size of the document. Measured on 7 December 2026 by
+# running `split_into_sections` over the text below at the shipped limits
+# (1500/200, backend/app/config.py): a 116,955-character document with no
+# blank line in it comes out as a single section of 116,954 characters,
+# and five of those build a 586,422-character prompt with the bounds
+# lifted - about 146,000 tokens, more than three times qwen3:8b's
+# 40,960-token context, so the employee got the HR fallback for a question
+# the handbook answers. Bounded, the same five and this file's QUESTION
+# come to 16,637 characters.
+
+# The repeated unit of the oversized fixture, and its length is load
+# bearing. `test_a_cut_section_does_not_strand_a_word_in_half` can only
+# fail if a cut at exactly MAX_SECTION_CHARACTERS - len(TRUNCATION_NOTE)
+# lands inside a word, and whether it does is arithmetic over this
+# string's length: at 51 characters, which is what this fixture used
+# before, 2994 % 51 = 36 put the flat cut on the space after "quarter",
+# so deleting the word-boundary code from the Gateway left every
+# assertion in that test passing. At 69 characters, 2994 % 69 = 27 puts it
+# inside the second "one". `test_the_fixture_cut_lands_inside_a_word`
+# below pins that, so the test cannot go vacuous again unnoticed.
+HUGE_SENTENCE = "Employees accrue one and one quarter days of paid leave every month. "
 
 
 def one_huge_section(characters: int = 117_000, section_id: int = 11) -> PromptSection:
@@ -144,7 +160,7 @@ def one_huge_section(characters: int = 117_000, section_id: int = 11) -> PromptS
     return PromptSection(
         section_id=section_id,
         heading="4.1 PAID TIME OFF",
-        text="Employees accrue one and one quarter days a month. " * (characters // 51),
+        text=HUGE_SENTENCE * (characters // len(HUGE_SENTENCE)),
         document="badly-formatted.txt",
     )
 
@@ -172,6 +188,21 @@ def test_a_cut_section_is_no_longer_than_the_section_limit():
     assert text.endswith(TRUNCATION_NOTE)
 
 
+def test_the_fixture_cut_lands_inside_a_word():
+    """Guards the test below, which is worth nothing without this.
+
+    The word-boundary search only shows up in the result when a cut at the
+    limit would have stranded a word, so if this fixture's arithmetic ever
+    puts the flat cut on a space again the test below passes whatever the
+    Gateway does. This fails loudly instead.
+    """
+    flat_cut = MAX_SECTION_CHARACTERS - len(TRUNCATION_NOTE)
+    text = one_huge_section().text
+
+    assert text[flat_cut] != " ", "a cut at the limit lands on whitespace: see HUGE_SENTENCE"
+    assert text[flat_cut - 1] != " ", "a cut at the limit lands on a word boundary"
+
+
 def test_a_cut_section_does_not_strand_a_word_in_half():
     huge = one_huge_section()
 
@@ -181,6 +212,12 @@ def test_a_cut_section_does_not_strand_a_word_in_half():
     assert bounded != huge.text.strip(), "nothing was cut, so this proves nothing"
     assert huge.text.startswith(kept)
     assert huge.text[len(kept)] == " ", "the cut landed inside a word"
+    # And it got there by stepping back from the limit, not by stopping
+    # short of it: a cut at the limit lands inside the second "one" (see
+    # HUGE_SENTENCE), so the kept text has to be shorter than the limit by
+    # a part-word and by no more than one sentence.
+    dropped = MAX_SECTION_CHARACTERS - len(TRUNCATION_NOTE) - len(kept)
+    assert 0 < dropped <= len(HUGE_SENTENCE), f"{dropped} characters given up for the boundary"
 
 
 def test_the_prompt_stays_within_its_limit_whatever_the_sections_contain():
@@ -649,22 +686,52 @@ def test_extra_fields_in_the_output_are_ignored_rather_than_refused():
 # fallback=False - so the employee was told the handbook does not cover
 # their question AND denied the Send to HR button, which is the one route
 # to a human and it closed exactly when it was needed.
+#
+# The first fix for that over-corrected and was worse than the defect: it
+# read "policy", "handbook", "documents", "text" and "information" as
+# refusal subjects, which are the words a real HR answer uses, so true
+# cited answers became fallbacks. Both directions are tested below, and
+# REAL_ANSWERS is where the seven that were destroyed now live.
 
 REFUSALS = [
     "The sections do not contain the answer.",
     "The provided sections do not contain information about dental cover.",
     "The sections do not cover sabbatical leave.",
-    "I'm sorry, the documents do not mention paternity pay.",
+    "I'm sorry, the sections do not mention paternity pay.",
+    "Unfortunately the excerpts do not address this.",
+    "The sections do not discuss this question. Please contact HR.",
+    "The retrieved sections do not provide an answer to this question.",
+    "The numbered sections do not specify a figure for this.",
+    # Subjects widened by a determiner or an adjective rather than
+    # changed, which is what the two optional slots in `_REFUSAL` are for.
+    "These sections do not contain the answer.",
+    "Those excerpts do not mention paternity pay.",
+    "The sections provided do not cover this.",
+    "The excerpts above do not cover sabbatical leave.",
+]
+
+# What the backstop no longer catches, and that is the deliberate side of
+# the trade (see `_REFUSAL`). Each of these says the SECTIONS it was given
+# are not the subject - it talks about the policy, the handbook or the
+# documents - and those are the words a real cited answer uses, so a check
+# that caught these destroyed real answers. Asserted below as reaching the
+# employee, which is the honest statement of the cost: a missed refusal
+# needs the model to disobey an explicit instruction, and the employee
+# gets a sentence saying to ask HR without the Send to HR button. Putting
+# the old subject list and the verb "have" back catches the first five of
+# these again - and turns six of the seven regression answers in
+# REAL_ANSWERS red at the same time, which is the price measured rather
+# than argued (7 December 2026).
+REFUSALS_THE_BACKSTOP_LETS_THROUGH = [
     "Unfortunately the handbook does not address this.",
     "The handbook does not discuss this question. Please contact HR.",
-    "The retrieved sections do not provide an answer to this question.",
     "The policy does not specify a figure for this.",
-    # The four wordings the first version of the check let through, each
-    # one a widening of the subject rather than of the claim.
-    "These sections do not contain the answer.",
     "This handbook does not cover sabbatical leave.",
     "Those documents do not mention paternity pay.",
-    "The sections provided do not cover this.",
+    # Never caught by any version of this check: the subject is not the
+    # excerpt set at all.
+    "I could not find this in the sections.",
+    "There is no information about dental cover in the sections.",
 ]
 
 REAL_ANSWERS = [
@@ -672,7 +739,8 @@ REAL_ANSWERS = [
     # Real handbook sentences, from data/handbook/txt as it stood on
     # 7 December 2026. An answer that quotes the handbook saying what it
     # does NOT do is the false positive that would do the damage, and
-    # these are the two closest of the 32 negations the handbook carries.
+    # these are the two closest of the 43 negated sentences the handbook
+    # carries (299 sentences in eight files, measured 7 December 2026).
     "It does not cover sickness, which is dealt with in section 4.3.",
     "Unused sick days do not carry over and are not paid out on leaving.",
     # Opens like a refusal and then answers. The reason the check matches
@@ -686,6 +754,29 @@ REAL_ANSWERS = [
     "you must use your issued laptop.",
     "The documents do not have a single answer: section 2.1 covers "
     "permanent staff and section 2.4 covers contractors.",
+    # The regression. Every one of these came back as the HR fallback on
+    # the first version of this check, reason "the sections did not cover
+    # the question, by the model's own answer", citation discarded, logged
+    # at INFO as normal operation - and every one of them is an answer on
+    # main. Reproduced 7 December 2026 through `LLMGateway.answer` against
+    # a real handbook section ("3.4 OVERTIME", "Exempt employees are not
+    # eligible for overtime pay.").
+    #
+    # The first is the product working correctly: a true, cited,
+    # one-sentence answer to "Is overtime paid to exempt employees?".
+    "The policy does not provide overtime pay for exempt employees.",
+    # "do not have to" means "is not required to", the opposite of a
+    # refusal. It matched because "have" was among the verbs.
+    "The documents do not have to be signed in person.",
+    # "cover" in the insurance sense, which is this handbook's own usage
+    # throughout 05-benefits-and-wellbeing.txt.
+    "The policy does not cover dependants over the age of 26.",
+    "The handbook does not have a dress code for remote staff.",
+    # A refusal that answers anyway, with no comma to stop the match. The
+    # clause words in `_REFUSAL` are what stop it.
+    "The sections do not cover this but you have 30 days to enrol.",
+    "The policy does not include employees involved in the hiring decision.",
+    "The handbook does not provide for unclaimed months to be carried over.",
 ]
 
 
@@ -737,13 +828,42 @@ def test_an_answer_that_is_only_a_refusal_is_a_fallback(refusal):
 @pytest.mark.parametrize("answer", REAL_ANSWERS)
 def test_a_real_answer_is_not_turned_into_a_fallback(answer):
     """The other half, and the half that would do the damage. A loose
-    phrase match would silence answers the handbook really does give."""
+    phrase match would silence answers the handbook really does give.
+
+    End to end through `answer` rather than against the pattern, because
+    what matters is what the employee gets: the sentence the model wrote
+    and the citation it hangs on, not whether a regex matched.
+    """
     provider = answering({"answer": answer, "citations": [{"section_id": 11}]})
 
     result = gateway(provider).answer(QUESTION, SECTIONS)
 
     assert result.fallback is False, answer
     assert result.answer == answer
+    assert [citation.section_id for citation in result.citations] == [11], answer
+
+
+@pytest.mark.parametrize("refusal", REFUSALS_THE_BACKSTOP_LETS_THROUGH)
+def test_a_refusal_the_backstop_does_not_know_reaches_the_employee(refusal):
+    """The cost of the narrowness, stated rather than hidden.
+
+    These are refusals, and they come back as answers. Each one needs the
+    model to have disobeyed an explicit instruction to answer empty, and
+    it costs one answer that tells the employee to ask HR without giving
+    them the button.
+
+    The other way round costs more. Putting the old subject list and the
+    verb "have" back catches the first five of these and turns six of the
+    seven regression answers in REAL_ANSWERS red with them (measured
+    7 December 2026); the last two were never caught by any version of
+    the check. An employee asking something the handbook answers in the
+    negative hits that every time.
+    """
+    provider = answering({"answer": refusal, "citations": [{"section_id": 11}]})
+
+    result = gateway(provider).answer(QUESTION, SECTIONS)
+
+    assert result.fallback is False, refusal
 
 
 def test_the_not_covered_reason_is_its_own_reason():
@@ -926,10 +1046,12 @@ def test_the_gateway_never_raises_whatever_the_provider_does():
 #
 # They agree by construction now (ON-78): the Gateway writes the label from
 # SECTION_MARKER and reads it back with SECTION_LABEL, which is derived from
-# that same template, and the Mock LLM imports the derived one. Before this
-# the mock held a second, independent regex spelling of the format - change
-# either spelling and the mock finds no labels, cites nothing, and turns
-# every mock answer into a fallback, which reads as a model problem.
+# that same template, and the Mock LLM reads that same object off the
+# gateway module. Before this the mock held a second, independent regex
+# spelling of the format - change either spelling and the mock finds no
+# labels, cites nothing, and turns every mock answer into a fallback,
+# which reads as a model problem rather than as the one-character edit it
+# was.
 
 
 def test_the_label_the_gateway_writes_is_the_label_it_reads():
@@ -944,10 +1066,39 @@ def test_the_label_the_gateway_writes_is_the_label_it_reads():
     assert found.group("heading") == "5.1 ELIGIBILITY AND ENROLMENT"
 
 
-def test_the_mock_reads_the_gateways_own_label_and_keeps_no_copy_of_it():
-    """One spelling of the format, not two. Re-introducing a local regex in
-    the mock would have to rebind this name, and that breaks here."""
-    assert mock_module.SECTION_LABEL is SECTION_LABEL
+def test_the_mock_follows_the_label_format_the_gateway_is_using(monkeypatch):
+    """One spelling of the format, not two - tested by moving the one.
+
+    Asserting that the mock's name for the reader `is` the Gateway's does
+    not test this at all: `re.compile` caches, so a duplicate regex in the
+    mock spelled the same way is the *identical* object and the assertion
+    passes with the duplication restored. That is how a reviewer defeated
+    the previous version of this test.
+
+    So the format is moved somewhere no remembered spelling can match, and
+    the mock has to follow it. A second spelling anywhere in the mock finds
+    no labels in this prompt, cites nothing, and the answer becomes a
+    fallback with no citations.
+    """
+    moved = "<<section {section_id}: {heading}>>"
+    monkeypatch.setattr(gateway_module, "SECTION_MARKER", moved)
+    monkeypatch.setattr(
+        gateway_module,
+        "SECTION_LABEL",
+        _label_reader(moved, section_id=r"(?P<section_id>\d+)", heading=r"(?P<heading>[^\n>]*)"),
+    )
+    mock = MockLLM()
+
+    result = gateway(mock).answer(QUESTION, SECTIONS)
+
+    assert "<<section 11: 5.1 ELIGIBILITY AND ENROLMENT>>" in mock.prompts[0]
+    assert "[section:11]" not in mock.prompts[0], "the Gateway ignored the moved format"
+    assert result.fallback is False, "the mock did not read the format the Gateway wrote"
+    assert [citation.section_id for citation in result.citations] == [11, 12]
+    assert [citation.heading for citation in result.citations] == [
+        "5.1 ELIGIBILITY AND ENROLMENT",
+        "5.2 MEDICAL AND DENTAL COVER",
+    ]
 
 
 def test_the_reader_follows_the_template_rather_than_a_remembered_format():
