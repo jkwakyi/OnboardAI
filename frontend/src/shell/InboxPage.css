@@ -4,6 +4,11 @@
  * Tokens only - every value here is a variable from ON-63. A page that
  * names its own colours or spacings is a page the theme cannot reach, and
  * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
+ *
+ * The `.escalation` rules style one escalation card. They live here rather
+ * than in the component library because the card is this page's (and
+ * ON-66's, which imports it), not a shared component - and this is the
+ * stylesheet that ships with it.
  */
 
 .inbox {
@@ -12,33 +17,15 @@
   gap: var(--space-4);
 }
 
-.inbox__list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-/*
- * One question. Separated by a rule rather than by spacing alone, because
- * a reply box and the next person's question run together otherwise and
- * it stops being obvious which question a reply belongs to.
- */
-.inbox__item {
+/* One escalation's contents, inside its own card. */
+.escalation {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
 }
 
-.inbox__item + .inbox__item {
-  padding-top: var(--space-5);
-  border-top: var(--border-width) solid var(--border);
-}
-
-.inbox__question {
+.escalation__question {
   margin: 0;
   color: var(--text);
   font-size: var(--text-md);
@@ -48,8 +35,8 @@
   overflow-wrap: anywhere;
 }
 
-/* The name and the wait, on one line that wraps when it has to. */
-.inbox__meta {
+/* How long it has been waiting, under the question. */
+.escalation__meta {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
@@ -58,12 +45,7 @@
   font-size: var(--text-sm);
 }
 
-.inbox__asker {
-  color: var(--text);
-  font-weight: var(--weight-medium);
-}
-
-.inbox__reply {
+.escalation__reply {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -73,7 +55,7 @@
 }
 
 /* The same treatment as a card's section label, from the same tokens. */
-.inbox__reply-label {
+.escalation__reply-label {
   margin: 0;
   color: var(--label-color);
   font-size: var(--label-size);
@@ -82,7 +64,7 @@
   text-transform: uppercase;
 }
 
-.inbox__reply-text {
+.escalation__reply-text {
   margin: 0;
   color: var(--text);
   font-size: var(--text-sm);
@@ -90,4 +72,14 @@
   /* HR's own line breaks are part of what they wrote. */
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/*
+ * The Resolve button sits at the end of the card rather than stretching
+ * across it: a flex column makes every child full width, and a full-width
+ * button reads as the card's own footer instead of as the action on the
+ * reply above it.
+ */
+.escalation__resolve {
+  align-self: flex-end;
 }

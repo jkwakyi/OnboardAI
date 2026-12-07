@@ -7,13 +7,18 @@
  * the request - the page's own guard is a courtesy to the person, not
  * the control.
  *
- * Three things about this page are deliberate.
+ * The build instruction on the ticket is the specification for what is
+ * on the screen: each escalation is a Card, accented
+ * `--accent-escalations`, carrying the employee's question, a
+ * StatusPill, a reply field and a Resolve button, and the page covers
+ * loading, empty, list, replying, resolving, error and retry.
  *
- * **The two sections are derived from the status, not from where a row
- * started.** A reply resolves the escalation, so the row leaves "Waiting
- * for a reply" and appears under "Answered" the moment the server
- * confirms it. Keeping it where it was would leave the page showing an
- * answered question in a list of questions waiting for an answer.
+ * **One escalation is one Card, and the Card is exported.** The
+ * dashboard home story (ON-66) shows escalations too, and a card
+ * reimplemented there would be a second answer to "what does an
+ * escalation look like" - the one that stops matching this page the
+ * first time either changes. `EscalationCard` renders read-only when it
+ * is given no `reply`, which is what that page needs.
  *
  * **Nothing is shown as done before the server says so.** The reply is
  * sent, and only the escalation the server sends back replaces the row.
@@ -23,56 +28,64 @@
  *
  * **The order is the server's.** Open first, longest wait at the top.
  * Re-sorting here would be a second implementation of the queue, and the
- * two would eventually disagree about who has been waiting longest.
+ * two would eventually disagree about who has been waiting longest. A
+ * resolved escalation therefore stays where it is rather than moving:
+ * what changes is its status pill, and the reply box becoming HR's
+ * reply.
  */
 import { useCallback, useEffect, useState } from 'react'
 
 import { ApiError, NetworkError } from '../api'
 import {
   OPEN,
+  RESOLVED,
   listEscalations,
   replyToEscalation,
   type EscalationDetail,
 } from '../api/escalations'
-import { Button, Card, EmptyState, ErrorState, FormField, Skeleton, StatusPill } from '../components'
+import {
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  FormField,
+  Skeleton,
+  StatusPill,
+  type StatusVariant,
+} from '../components'
 import { CircleCheckBig, Inbox } from '../components/icons'
 import { useSession } from '../session/SessionContext'
 import './InboxPage.css'
 
-export const WAITING_LABEL = 'Waiting for a reply'
-export const ANSWERED_LABEL = 'Answered'
 export const REPLY_LABEL = 'Your reply'
 export const REPLY_HELPER =
   'The employee reads this in the chat page. Sending it resolves the question.'
-export const SEND_LABEL = 'Send reply'
+/** The button the ticket names: it sends the reply and resolves the question. */
+export const RESOLVE_LABEL = 'Resolve'
+export const HR_REPLY_LABEL = 'HR reply'
 
-export const EMPTY_TITLE = 'No questions have been sent to HR'
+export const LOADING_LABEL = 'Loading the inbox'
+
+export const EMPTY_TITLE = 'No questions are waiting for a reply'
 export const EMPTY_DETAIL =
   'When the assistant cannot answer from the approved documents, an employee can send the question here and it appears in this list.'
 
 export const LOAD_FAILED_TITLE = 'The inbox could not be loaded'
 
-/** What the page is doing, as one value rather than a set of booleans. */
-type InboxState =
-  | { phase: 'loading' }
-  | { phase: 'ready'; escalations: EscalationDetail[] }
-  | { phase: 'failed'; message: string }
-
 /**
- * One reply box: what has been typed, and whether it is in flight.
+ * The status, as a pill.
  *
- * Per escalation, because two administrators' worth of half-written
- * replies in one shared field is how a reply ends up on the wrong
- * question.
+ * The two values are the contracts' own - an escalation is "saved as
+ * open and later marked resolved with HR's reply" - and a status this
+ * page does not know is shown as the server sent it rather than being
+ * mapped to the nearest one it does. Guessing would put a green pill on
+ * a state nobody here has seen.
  */
-interface Draft {
-  text: string
-  sending: boolean
-  /** The server's own words, when it refused the reply. */
-  error?: string
+export function statusPill(status: string): { label: string; variant: StatusVariant } {
+  if (status === OPEN) return { label: 'Open', variant: 'warning' }
+  if (status === RESOLVED) return { label: 'Resolved', variant: 'success' }
+  return { label: status, variant: 'neutral' }
 }
-
-const BLANK: Draft = { text: '', sending: false }
 
 /**
  * How long a question has been in.
@@ -92,9 +105,129 @@ export function sentLabel(iso: string, now: Date = new Date()): string {
   return `Sent ${String(days)} days ago`
 }
 
-/** "1 question" rather than "1 questions". */
-export function questionCount(total: number): string {
-  return total === 1 ? '1 question' : `${String(total)} questions`
+/** What the page is doing, as one value rather than a set of booleans. */
+type InboxState =
+  | { phase: 'loading' }
+  | { phase: 'ready'; escalations: EscalationDetail[] }
+  | { phase: 'failed'; message: string }
+
+/**
+ * One reply box: what has been typed, and whether it is in flight.
+ *
+ * Per escalation, because two half-written replies in one shared field
+ * is how a reply ends up on the wrong question.
+ */
+export interface Draft {
+  text: string
+  sending: boolean
+  /** The server's own words, when it refused the reply. */
+  error?: string
+}
+
+export const BLANK_DRAFT: Draft = { text: '', sending: false }
+
+/**
+ * Everything a card needs to be replied to.
+ *
+ * One optional prop rather than three, so "this card can be answered"
+ * is a single thing a caller either passes or does not. ON-66's
+ * dashboard passes nothing and gets the same card, read-only.
+ */
+export interface ReplyBox {
+  draft: Draft
+  onType: (id: number, text: string) => void
+  onResolve: (escalation: EscalationDetail, reply: string) => void
+}
+
+export interface EscalationCardProps {
+  escalation: EscalationDetail
+  /** Omit to render the card read-only. */
+  reply?: ReplyBox
+}
+
+/**
+ * One escalation: the question, who asked, its status, and - when the
+ * page can answer it - a reply field and the Resolve button.
+ *
+ * HR's reply is shown whenever there is one, so a resolved escalation
+ * reads as the exchange it was rather than as a question with a green
+ * pill beside it.
+ */
+export function EscalationCard({ escalation, reply }: EscalationCardProps) {
+  const pill = statusPill(escalation.status)
+
+  return (
+    <Card
+      accent="escalations"
+      action={<StatusPill variant={pill.variant}>{pill.label}</StatusPill>}
+      // The asker's name names the card, because half the questions in
+      // an inbox cannot be answered without knowing whose they are - and
+      // it gives each card a region a screen reader can be moved to.
+      label={escalation.employee.full_name}
+    >
+      <div className="escalation">
+        <p className="escalation__question">{escalation.question}</p>
+        <p className="escalation__meta">
+          <time dateTime={escalation.created_at}>{sentLabel(escalation.created_at)}</time>
+        </p>
+
+        {escalation.hr_reply !== null && (
+          <div className="escalation__reply">
+            <p className="escalation__reply-label">{HR_REPLY_LABEL}</p>
+            <p className="escalation__reply-text">{escalation.hr_reply}</p>
+          </div>
+        )}
+
+        {escalation.status === OPEN && reply !== undefined && (
+          <ReplyForm escalation={escalation} {...reply} />
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function ReplyForm({
+  escalation,
+  draft,
+  onType,
+  onResolve,
+}: { escalation: EscalationDetail } & ReplyBox) {
+  const empty = draft.text.trim() === ''
+
+  return (
+    <>
+      <FormField
+        as="textarea"
+        error={draft.error}
+        helper={REPLY_HELPER}
+        label={`${REPLY_LABEL} to ${escalation.employee.full_name}`}
+        onChange={(event) => {
+          onType(escalation.id, event.target.value)
+        }}
+        rows={3}
+        value={draft.text}
+      />
+
+      <Button
+        className="escalation__resolve"
+        // A blank reply is refused by the server, because an escalation
+        // resolved with nothing in it looks to the employee exactly like
+        // one still waiting. Saying so by what the button will do is
+        // kinder than letting them write nothing and be told off.
+        disabled={empty}
+        icon={<CircleCheckBig />}
+        // While the reply is in flight the button is busy and cannot be
+        // pressed again - a second press would be a second PATCH, and
+        // the server answers the loser of that race with a 409.
+        loading={draft.sending}
+        onClick={() => {
+          onResolve(escalation, draft.text)
+        }}
+      >
+        {RESOLVE_LABEL}
+      </Button>
+    </>
+  )
 }
 
 export default function InboxPage() {
@@ -180,11 +313,27 @@ export default function InboxPage() {
     [api],
   )
 
+  /**
+   * `send` with its promise dropped on purpose.
+   *
+   * A card's `onResolve` is a click handler, and nothing waits on it: the
+   * whole of what the page shows while the reply is in flight comes from
+   * `draft.sending`. Keeping the handler synchronous is what stops a
+   * caller - ON-66's dashboard included - having to know that.
+   */
+  const resolve = useCallback(
+    (escalation: EscalationDetail, reply: string): void => {
+      void send(escalation, reply)
+    },
+    [send],
+  )
+
   if (state.phase === 'loading') {
     return (
       <div className="inbox">
-        <Card accent="escalations" label={WAITING_LABEL}>
-          <Skeleton label="Loading the inbox" lines={4} />
+        {/* The shape of a card, in the card it is loading into. */}
+        <Card accent="escalations">
+          <Skeleton label={LOADING_LABEL} lines={4} />
         </Card>
       </div>
     )
@@ -205,7 +354,6 @@ export default function InboxPage() {
   }
 
   const waiting = state.escalations.filter((row) => row.status === OPEN)
-  const answered = state.escalations.filter((row) => row.status !== OPEN)
 
   return (
     <div className="inbox">
@@ -217,115 +365,24 @@ export default function InboxPage() {
         {announcement}
       </p>
 
-      {state.escalations.length === 0 && (
+      {/* Empty means nothing to answer, which is the state an HR
+          administrator opens this page to find out about. Anything
+          already answered is still listed below it. */}
+      {waiting.length === 0 && (
         <EmptyState description={EMPTY_DETAIL} icon={<Inbox />} title={EMPTY_TITLE} />
       )}
 
-      {waiting.length > 0 && (
-        <Card
-          accent="escalations"
-          action={<StatusPill variant="warning">{questionCount(waiting.length)}</StatusPill>}
-          label={WAITING_LABEL}
-        >
-          <ul className="inbox__list">
-            {waiting.map((row) => (
-              <Waiting
-                draft={drafts[row.id] ?? BLANK}
-                escalation={row}
-                key={row.id}
-                onSend={send}
-                onType={edit}
-              />
-            ))}
-          </ul>
-        </Card>
-      )}
-
-      {answered.length > 0 && (
-        <Card
-          action={<StatusPill variant="success">{questionCount(answered.length)}</StatusPill>}
-          label={ANSWERED_LABEL}
-        >
-          <ul className="inbox__list">
-            {answered.map((row) => (
-              <Answered escalation={row} key={row.id} />
-            ))}
-          </ul>
-        </Card>
-      )}
+      {state.escalations.map((row) => (
+        <EscalationCard
+          escalation={row}
+          key={row.id}
+          reply={
+            row.status === OPEN
+              ? { draft: drafts[row.id] ?? BLANK_DRAFT, onType: edit, onResolve: resolve }
+              : undefined
+          }
+        />
+      ))}
     </div>
-  )
-}
-
-function Asked({ escalation }: { escalation: EscalationDetail }) {
-  return (
-    <>
-      <p className="inbox__question">{escalation.question}</p>
-      <p className="inbox__meta">
-        {/* The name, because half the questions in an inbox cannot be
-            answered without knowing whose they are. */}
-        <span className="inbox__asker">{escalation.employee.full_name}</span>
-        <time dateTime={escalation.created_at}>{sentLabel(escalation.created_at)}</time>
-      </p>
-    </>
-  )
-}
-
-function Waiting({
-  escalation,
-  draft,
-  onType,
-  onSend,
-}: {
-  escalation: EscalationDetail
-  draft: Draft
-  onType: (id: number, text: string) => void
-  onSend: (escalation: EscalationDetail, reply: string) => Promise<void>
-}) {
-  const empty = draft.text.trim() === ''
-
-  return (
-    <li className="inbox__item">
-      <Asked escalation={escalation} />
-
-      <FormField
-        as="textarea"
-        error={draft.error}
-        helper={REPLY_HELPER}
-        label={`${REPLY_LABEL} to ${escalation.employee.full_name}`}
-        onChange={(event) => {
-          onType(escalation.id, event.target.value)
-        }}
-        rows={3}
-        value={draft.text}
-      />
-
-      <Button
-        // A blank reply is refused by the server, because an escalation
-        // resolved with nothing in it looks to the employee exactly like
-        // one still waiting. Saying so by what the button will do is
-        // kinder than letting them write nothing and be told off.
-        disabled={empty}
-        icon={<CircleCheckBig />}
-        loading={draft.sending}
-        onClick={() => {
-          void onSend(escalation, draft.text)
-        }}
-      >
-        {SEND_LABEL}
-      </Button>
-    </li>
-  )
-}
-
-function Answered({ escalation }: { escalation: EscalationDetail }) {
-  return (
-    <li className="inbox__item">
-      <Asked escalation={escalation} />
-      <div className="inbox__reply">
-        <p className="inbox__reply-label">{ANSWERED_LABEL}</p>
-        <p className="inbox__reply-text">{escalation.hr_reply}</p>
-      </div>
-    </li>
   )
 }
