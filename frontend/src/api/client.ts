@@ -41,6 +41,12 @@ export const API_BASE_URL = (
  * connection and then says nothing is indistinguishable from a slow one,
  * and the employee sits in front of "Searching the HR documents…"
  * forever with nothing to press.
+ *
+ * **It bounds the whole exchange, not the headers.** `fetch` settles as
+ * soon as the response headers arrive; reading the body is a second wait
+ * after that. A limit on the first alone leaves a server that sends
+ * headers and then stalls part-way through the body exactly as unbounded
+ * as before — the same defect, one step later.
  */
 export const REQUEST_TIMEOUT_MS = 30_000
 
@@ -103,65 +109,80 @@ export function createApiClient({
       headers['Content-Type'] = 'application/json'
     }
 
-    let response: Response
+    // One clock for the whole exchange. Raced against our own rather
+    // than aborted through a signal of our own: `signal` belongs to the
+    // caller and is passed through untouched, and `fetchImpl` is
+    // injected, so the clock is the only thing this can rely on to
+    // release whoever is waiting.
+    //
+    // It is armed once here and raced against **every** wait below —
+    // the headers and then the body — because `fetch` settles when the
+    // headers arrive and a server that then stalls mid-body would
+    // otherwise be as unbounded as one that never answered at all.
     let expiry: ReturnType<typeof setTimeout> | undefined
+    const ranOut = new Promise<never>((_resolve, reject) => {
+      expiry = setTimeout(() => {
+        reject(new NetworkError(TIMEOUT_MESSAGE))
+      }, REQUEST_TIMEOUT_MS)
+    })
+    /** Whichever happens first: this step, or the clock running out. */
+    const withinBound = <V>(step: Promise<V>): Promise<V> => Promise.race([step, ranOut])
+
     try {
-      // Raced against our own clock rather than aborted through a signal
-      // of our own: `signal` belongs to the caller and is passed through
-      // untouched, and `fetchImpl` is injected, so the clock is the only
-      // thing this can rely on to release whoever is waiting.
-      response = await Promise.race([
-        fetchImpl(`${baseUrl}${path}`, {
-          method,
-          headers,
-          body: formData ?? (body === undefined ? undefined : JSON.stringify(body)),
-          signal,
-        }),
-        new Promise<never>((_resolve, reject) => {
-          expiry = setTimeout(() => {
-            reject(new NetworkError(TIMEOUT_MESSAGE))
-          }, REQUEST_TIMEOUT_MS)
-        }),
-      ])
-    } catch (failure) {
-      // Our own timeout, already worded for the person waiting. `fetch`
-      // never throws this class, so it can only have come from above.
-      if (failure instanceof NetworkError) throw failure
-      // An aborted request is the caller's own doing, not a network
-      // problem, and must not be reported as one.
-      if (failure instanceof DOMException && failure.name === 'AbortError') throw failure
-      throw new NetworkError(NETWORK_MESSAGE)
+      let response: Response
+      try {
+        response = await withinBound(
+          fetchImpl(`${baseUrl}${path}`, {
+            method,
+            headers,
+            body: formData ?? (body === undefined ? undefined : JSON.stringify(body)),
+            signal,
+          }),
+        )
+      } catch (failure) {
+        // Our own timeout, already worded for the person waiting.
+        // `fetch` never throws this class, so it can only have come from
+        // the clock.
+        if (failure instanceof NetworkError) throw failure
+        // An aborted request is the caller's own doing, not a network
+        // problem, and must not be reported as one.
+        if (failure instanceof DOMException && failure.name === 'AbortError') throw failure
+        throw new NetworkError(NETWORK_MESSAGE)
+      }
+
+      if (response.status === 401) {
+        // Before reading the body: whatever it says, the session is over,
+        // and leaving a signed-out person looking at a signed-in page is
+        // worse than a redirect they did not ask for.
+        onUnauthorised?.()
+      }
+
+      if (!response.ok) {
+        throw new ApiError(
+          response.status,
+          detailFrom(await withinBound(readBody(response))) ?? messageForStatus(response.status),
+          retryAfterFrom(response),
+        )
+      }
+
+      if (response.status === 204) {
+        return undefined as T
+      }
+
+      const parsed = await withinBound(readBody(response))
+      if (parsed === undefined) {
+        throw new ApiError(response.status, 'The server sent a reply that could not be read.')
+      }
+      return parsed as T
     } finally {
-      // Whatever happened, the clock is no longer wanted: a page asks a
-      // question per turn and a timer left armed for each one fires into
-      // a request that finished long ago.
+      // Whatever happened — answered, refused, timed out, or a failure
+      // nobody planned for — the clock is no longer wanted: a page asks
+      // a question per turn and a timer left armed for each one fires
+      // into a request that finished long ago. In `finally` rather than
+      // on the way out of the success path, because the failure paths
+      // leave a timer behind just as readily.
       clearTimeout(expiry)
     }
-
-    if (response.status === 401) {
-      // Before reading the body: whatever it says, the session is over,
-      // and leaving a signed-out person looking at a signed-in page is
-      // worse than a redirect they did not ask for.
-      onUnauthorised?.()
-    }
-
-    if (!response.ok) {
-      throw new ApiError(
-        response.status,
-        detailFrom(await readBody(response)) ?? messageForStatus(response.status),
-        retryAfterFrom(response),
-      )
-    }
-
-    if (response.status === 204) {
-      return undefined as T
-    }
-
-    const parsed = await readBody(response)
-    if (parsed === undefined) {
-      throw new ApiError(response.status, 'The server sent a reply that could not be read.')
-    }
-    return parsed as T
   }
 
   function upload<T>(path: string, formData: FormData, options: UploadOptions = {}): Promise<T> {
