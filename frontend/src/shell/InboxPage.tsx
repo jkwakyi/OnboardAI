@@ -198,6 +198,10 @@ function ReplyForm({
     <>
       <FormField
         as="textarea"
+        // Not editable while it is being sent. The reply that reaches the
+        // employee is the text the request carried, so letting it be
+        // changed mid-flight would show one thing and send another.
+        disabled={draft.sending}
         error={draft.error}
         helper={REPLY_HELPER}
         label={`${REPLY_LABEL} to ${escalation.employee.full_name}`}
@@ -218,7 +222,10 @@ function ReplyForm({
         icon={<CircleCheckBig />}
         // While the reply is in flight the button is busy and cannot be
         // pressed again - a second press would be a second PATCH, and
-        // the server answers the loser of that race with a 409.
+        // the server answers the loser of that race with a 409. That
+        // holds only because `edit` carries `sending` over instead of
+        // resetting it: when it did reset it, one keystroke here put the
+        // button back and the second press went through.
         loading={draft.sending}
         onClick={() => {
           onResolve(escalation, draft.text)
@@ -265,7 +272,15 @@ export default function InboxPage() {
   }, [load])
 
   const edit = useCallback((id: number, text: string): void => {
-    setDrafts((current) => ({ ...current, [id]: { text, sending: false } }))
+    // `sending` is carried over rather than reset. Writing the whole
+    // draft back as `{ text, sending: false }` meant one keystroke while
+    // a reply was in flight un-busied the Resolve button, and a second
+    // press sent a second PATCH - the race the button's own comment
+    // claims is impossible. An edit changes the text and nothing else.
+    setDrafts((current) => ({
+      ...current,
+      [id]: { ...(current[id] ?? BLANK_DRAFT), text },
+    }))
   }, [])
 
   const send = useCallback(

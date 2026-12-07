@@ -21,7 +21,7 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 import { API_BASE_URL } from '../api'
@@ -328,6 +328,38 @@ it('shows the Resolve button working, and refuses a second press, while the repl
 
   expect(await screen.findByText(HR_REPLY_LABEL)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: RESOLVE_LABEL })).toBeNull()
+})
+
+it('stays busy when the reply is typed into while it is in flight', async () => {
+  // The hole in the test above. It proved the button goes disabled on the
+  // press, but never touched the keyboard afterwards - and an edit used to
+  // write the whole draft back as `{ text, sending: false }`, so a single
+  // keystroke re-enabled the button and a second press sent a second
+  // PATCH. The comment on the button claimed that race was impossible.
+  open()
+  await screen.findByText('Am I paid for jury duty?')
+
+  await userEvent.type(replyBox(), 'Yes, up to ten days.')
+  const held = pending()
+  await userEvent.click(resolveButton())
+
+  await waitFor(() => {
+    expect(resolveButton()).toBeDisabled()
+  })
+  // The box is closed for editing while its text is on its way, so what
+  // the employee reads is what the request carried.
+  expect(replyBox()).toBeDisabled()
+
+  // Type anyway, the way a browser would let someone with a keyboard.
+  fireEvent.change(replyBox(), { target: { value: 'Yes, up to ten days!!' } })
+
+  expect(resolveButton()).toBeDisabled()
+  expect(resolveButton()).toHaveAttribute('aria-busy', 'true')
+  await userEvent.click(resolveButton())
+  expect(requests('PATCH')).toHaveLength(1)
+
+  held.resolve({ ...WAITING, status: 'resolved', hr_reply: 'Yes, up to ten days.' })
+  expect(await screen.findByText(HR_REPLY_LABEL)).toBeInTheDocument()
 })
 
 it('sends the reply to the escalation being answered', async () => {
