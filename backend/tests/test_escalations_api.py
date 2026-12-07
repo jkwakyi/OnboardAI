@@ -1,10 +1,21 @@
-"""POST /api/escalations (ON-20, E1 to E2).
+"""The escalation endpoints (ON-20 and ON-21, E1 to E3).
 
-The endpoint and the Escalation Service behind it, through a real HTTP
-client against a throwaway database.
+`POST /api/escalations` is ON-20; `GET /api/escalations` and
+`PATCH /api/escalations/{id}` are ON-21. The endpoints and the Escalation
+Service behind them, through a real HTTP client against a throwaway
+database.
 
-Three of these matter more than the rest, and none of them is the happy
-path:
+Five of these matter more than the rest, and none of them is the happy
+path. The three ON-20 left, and two ON-21 adds:
+
+* **An employee gets back their own escalations and nobody else's.** One
+  endpoint serves the HR Inbox and the Chat Page, so the only thing
+  between an employee and the whole company's questions to HR is which
+  rows this endpoint decides to return.
+* **An employee cannot resolve anything.** Replying is HR's, and a
+  resolved escalation is one nobody is coming back to.
+
+The ON-20 three:
 
 * **The question comes from the chat log, not the request.** Otherwise
   HR's inbox fills with questions nobody asked, each one linked to a
@@ -55,10 +66,22 @@ def accounts(auth_env, db_session):
 
 @pytest.fixture
 def api(auth_env, db_session, accounts):
+    """The real application, with the real Auth Check and this database.
+
+    Not entered as a context manager, which is the one thing here worth a
+    comment. Entering a `TestClient` runs the application's startup
+    hooks, and one of those asks whether PostgreSQL is reachable - which
+    on a machine with the dev stack down does not fail but *waits*: 260
+    seconds, measured on 7 December 2026, once per test in this file.
+
+    Nothing these endpoints read is prepared by that lifespan (it
+    configures logging, makes the upload directory and logs
+    connectivity), and `conftest.py`'s own `client` fixture is built this
+    way deliberately for the same reason.
+    """
     app = create_app()
     app.dependency_overrides[get_session] = lambda: db_session
-    with TestClient(app) as client:
-        yield client
+    return TestClient(app)
 
 
 def headers_for(accounts, who: str = "employee") -> dict[str, str]:
@@ -84,6 +107,33 @@ def send(api, accounts, chat_log_id: int, who: str = "employee"):
     return api.post(
         ESCALATIONS, json={"chat_log_id": chat_log_id}, headers=headers_for(accounts, who)
     )
+
+
+def listing(api, accounts, who: str = "employee"):
+    return api.get(ESCALATIONS, headers=headers_for(accounts, who))
+
+
+def answer(api, accounts, escalation_id, body=None, who: str = "hr"):
+    return api.patch(
+        f"{ESCALATIONS}/{escalation_id}",
+        json={"hr_reply": "Yes - up to ten days, paid."} if body is None else body,
+        headers=headers_for(accounts, who),
+    )
+
+
+def escalate(
+    api, accounts, db_session, who: str = "employee", question="Am I paid for jury duty?"
+) -> int:
+    """Send a question to HR the way the Chat Page does, and return its id.
+
+    Through the real POST rather than a row written straight into the
+    table, so what the list and the reply endpoints are read against is
+    an escalation this API actually produces.
+    """
+    chat_log = _chat(db_session, accounts[who], question=question)
+    response = send(api, accounts, chat_log.id, who)
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
 
 
 # --- the happy path ------------------------------------------------------
@@ -332,14 +382,349 @@ def test_the_response_does_not_carry_fields_that_are_always_empty(api, accounts,
     assert set(body) == {"id", "chat_log_id", "question", "status", "created_at"}
 
 
-def test_only_the_three_endpoints_the_contracts_define_exist(api, accounts):
-    """GET and PATCH are ON-21 and ON-22, and are not here yet.
+def test_the_contracts_three_escalation_endpoints_are_the_three_that_exist(api, accounts):
+    """Three, and no fourth invented alongside them.
 
-    An endpoint that exists and does nothing is worse than one that is
-    absent, because a client finds it and believes it.
+    An endpoint the contracts do not define is one three people have to
+    maintain and one the design never agreed to. 405 everywhere means the
+    path is routed and the method is not.
     """
-    # 405 for GET: the path is routed, that method is not.
-    assert api.get(ESCALATIONS, headers=headers_for(accounts)).status_code == 405
-    # 404 for PATCH: there is no route at that path at all, so nothing -
-    # not even Auth Check, which is attached to the router - runs.
-    assert api.patch(f"{ESCALATIONS}/1", headers=headers_for(accounts)).status_code == 404
+    hr = headers_for(accounts, "hr")
+
+    assert api.delete(f"{ESCALATIONS}/1", headers=hr).status_code == 405
+    assert api.post(f"{ESCALATIONS}/1", json={}, headers=hr).status_code == 405
+    # No endpoint for one escalation on its own: the Chat Page reads the
+    # list (E4, ON-22), so there is nothing for this to be for.
+    assert api.get(f"{ESCALATIONS}/1", headers=hr).status_code == 405
+
+
+# --- GET: the HR Inbox's half (E3) ------------------------------------------
+
+
+def test_hr_sees_the_questions_employees_have_sent(api, accounts, db_session):
+    """E3: "the HR administrator sees it in the HR Inbox"."""
+    escalate(api, accounts, db_session, question="Am I paid for jury duty?")
+    escalate(api, accounts, db_session, who="colleague", question="Is my probation over?")
+
+    response = listing(api, accounts, "hr")
+
+    assert response.status_code == 200
+    assert sorted(row["question"] for row in response.json()) == [
+        "Am I paid for jury duty?",
+        "Is my probation over?",
+    ]
+
+
+def test_hr_is_told_who_asked(api, accounts, db_session):
+    """Half the questions in an inbox cannot be answered without it.
+
+    Asserted with the colleague, who is not the first row in `users`, so
+    a hard-coded id or the wrong join cannot read as correct.
+    """
+    escalate(api, accounts, db_session, who="colleague", question="Is my probation over?")
+
+    asked_by = listing(api, accounts, "hr").json()[0]["employee"]
+
+    assert asked_by == {"id": accounts["colleague"].id, "full_name": "Sam Okafor"}
+
+
+def test_the_inbox_does_not_carry_the_employees_email_address(api, accounts, db_session):
+    """HR replies through this endpoint and the employee reads it in the
+    chat page, so an address here is contact detail published for no use
+    the flow has."""
+    escalate(api, accounts, db_session, who="colleague")
+
+    assert accounts["colleague"].email not in listing(api, accounts, "hr").text
+
+
+def test_answered_questions_sink_below_the_ones_still_waiting(api, accounts, db_session):
+    """The inbox is a queue of people waiting for an answer."""
+    answered = escalate(api, accounts, db_session, question="Am I paid for jury duty?")
+    waiting = escalate(api, accounts, db_session, question="Is there a commuter benefit?")
+    assert answer(api, accounts, answered).status_code == 200
+
+    assert [row["id"] for row in listing(api, accounts, "hr").json()] == [waiting, answered]
+
+
+# --- GET: the employee's half, which is the security property --------------
+
+
+def test_an_employee_gets_their_own_escalations_and_nobody_elses(api, accounts, db_session):
+    """The sharpest rule in the ticket, from the endpoint.
+
+    One endpoint serves both pages, and Auth Check guards routes rather
+    than rows (TD-21) - so if this endpoint does not filter, every
+    employee reads every question anybody has ever sent to HR.
+    """
+    mine = escalate(api, accounts, db_session, question="Am I paid for jury duty?")
+    escalate(api, accounts, db_session, who="colleague", question="Is my probation over?")
+
+    response = listing(api, accounts, "employee")
+
+    assert response.status_code == 200
+    assert [row["id"] for row in response.json()] == [mine]
+    assert "probation" not in response.text
+
+
+def test_the_role_that_decides_is_the_one_in_the_table(api, accounts, db_session):
+    """A token is a snapshot taken at login; a role can change inside its
+    lifetime (TD-19 says the same of the account itself). An employee
+    holding a token that claims otherwise still gets their own rows."""
+    escalate(api, accounts, db_session, question="Am I paid for jury duty?")
+    escalate(api, accounts, db_session, who="colleague", question="Is my probation over?")
+    employee = accounts["employee"]
+    claims_to_be_hr = issue_token(
+        employee.id,
+        email=employee.email,
+        full_name=employee.full_name,
+        role="hr_administrator",
+    )
+
+    response = api.get(ESCALATIONS, headers={"Authorization": f"{BEARER} {claims_to_be_hr}"})
+
+    assert response.status_code == 200
+    assert [row["question"] for row in response.json()] == ["Am I paid for jury duty?"]
+
+
+def test_somebody_who_has_sent_nothing_gets_an_empty_list(api, accounts, db_session):
+    escalate(api, accounts, db_session, who="colleague")
+
+    response = listing(api, accounts, "employee")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_the_list_is_behind_auth_check(api):
+    assert api.get(ESCALATIONS).status_code == 401
+
+
+def test_the_list_refuses_a_token_for_an_account_that_is_gone(api, accounts):
+    """TD-19 again, and it decides which rows come back - so an account
+    that is gone must not be treated as anything at all."""
+    gone = issue_token(9999, email="gone@example.com", full_name="Gone", role="hr_administrator")
+
+    response = api.get(ESCALATIONS, headers={"Authorization": f"{BEARER} {gone}"})
+
+    assert response.status_code == 401
+
+
+# --- what a listed escalation carries ---------------------------------------
+
+
+def test_a_listed_escalation_carries_what_both_pages_need(api, accounts, db_session):
+    """`hr_reply` and `resolved_at` arrive with this endpoint, as the POST
+    response's docstring said they would: they are null while an
+    escalation is open, which is a state rather than an always-empty
+    field."""
+    escalate(api, accounts, db_session)
+
+    row = listing(api, accounts, "employee").json()[0]
+
+    assert set(row) == {
+        "id",
+        "chat_log_id",
+        "question",
+        "status",
+        "hr_reply",
+        "created_at",
+        "resolved_at",
+        "employee",
+    }
+
+
+def test_an_open_escalation_has_no_reply_and_no_resolved_time(api, accounts, db_session):
+    escalate(api, accounts, db_session)
+
+    row = listing(api, accounts, "employee").json()[0]
+
+    assert row["status"] == "open"
+    assert row["hr_reply"] is None
+    assert row["resolved_at"] is None
+
+
+# --- PATCH: HR replies and the escalation is closed (E3) --------------------
+
+
+def test_hr_can_reply_and_mark_it_resolved(api, accounts, db_session):
+    """The ticket's second acceptance criterion, in one request."""
+    escalation_id = escalate(api, accounts, db_session)
+
+    response = answer(api, accounts, escalation_id)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "resolved"
+    assert body["hr_reply"] == "Yes - up to ten days, paid."
+    assert body["resolved_at"] is not None
+
+
+def test_the_reply_reaches_the_employee_who_asked(api, accounts, db_session):
+    """E3 into E4: what HR writes is what the employee reads back.
+
+    Not an assertion about the page - that is ON-22 - but about the only
+    route the reply can travel to reach it.
+    """
+    escalation_id = escalate(api, accounts, db_session)
+
+    answer(api, accounts, escalation_id)
+    mine = listing(api, accounts, "employee").json()[0]
+
+    assert mine["id"] == escalation_id
+    assert mine["hr_reply"] == "Yes - up to ten days, paid."
+    assert mine["status"] == "resolved"
+
+
+def test_it_records_which_administrator_replied(api, accounts, db_session):
+    escalation_id = escalate(api, accounts, db_session)
+
+    answer(api, accounts, escalation_id)
+
+    saved = db_session.scalars(select(Escalation)).one()
+    assert saved.resolved_by_id == accounts["hr"].id
+    assert saved.resolved_at is not None
+
+
+def test_the_reply_is_saved_without_the_space_around_it(api, accounts, db_session):
+    escalation_id = escalate(api, accounts, db_session)
+
+    body = answer(api, accounts, escalation_id, {"hr_reply": "  Yes, ten days.\n\n"}).json()
+
+    assert body["hr_reply"] == "Yes, ten days."
+
+
+def test_the_status_is_not_the_callers_to_set_either(api, accounts, db_session):
+    """Replying resolves it. A caller sending `status` does not get to
+    reply and leave it open, which would be a question HR has answered
+    sitting in the queue forever."""
+    escalation_id = escalate(api, accounts, db_session)
+
+    body = answer(api, accounts, escalation_id, {"hr_reply": "Yes.", "status": "open"}).json()
+
+    assert body["status"] == "resolved"
+    assert db_session.scalars(select(Escalation)).one().status == "resolved"
+
+
+# --- PATCH: who may, and what is refused ------------------------------------
+
+
+def test_an_employee_may_not_reply_to_their_own_escalation(api, accounts, db_session):
+    """HR-only, which Auth Check enforces from its own table. Tested
+    against the employee's *own* escalation, because "it is mine" is the
+    most plausible reason somebody would expect this to be allowed."""
+    escalation_id = escalate(api, accounts, db_session)
+
+    response = answer(api, accounts, escalation_id, who="employee")
+
+    assert response.status_code == 403
+    unchanged = db_session.scalars(select(Escalation)).one()
+    assert unchanged.status == "open"
+    assert unchanged.hr_reply is None
+
+
+def test_an_employee_may_not_reply_to_a_colleagues_escalation(api, accounts, db_session):
+    escalation_id = escalate(api, accounts, db_session, who="colleague")
+
+    assert answer(api, accounts, escalation_id, who="employee").status_code == 403
+    assert db_session.scalars(select(Escalation)).one().hr_reply is None
+
+
+def test_a_blank_reply_is_refused(api, accounts, db_session):
+    """A resolved escalation with nothing in it looks, to the employee
+    waiting in the chat page, exactly like one still waiting."""
+    escalation_id = escalate(api, accounts, db_session)
+
+    for blank in ("", "   ", "\n\t"):
+        assert answer(api, accounts, escalation_id, {"hr_reply": blank}).status_code == 422
+
+    assert db_session.scalars(select(Escalation)).one().status == "open"
+
+
+def test_a_request_with_no_reply_in_it_is_refused(api, accounts, db_session):
+    escalation_id = escalate(api, accounts, db_session)
+
+    assert answer(api, accounts, escalation_id, {}).status_code == 422
+
+
+def test_an_escalation_that_does_not_exist_cannot_be_answered(api, accounts):
+    assert answer(api, accounts, 9999).status_code == 404
+
+
+def test_an_escalation_id_of_zero_is_refused_before_the_database_is_asked(api, accounts):
+    assert answer(api, accounts, 0).status_code == 422
+
+
+def test_answering_the_same_question_twice_is_refused(api, accounts, db_session):
+    """Two administrators in the inbox at once, or one pressing twice.
+
+    The employee has already read the first reply, so the second must not
+    quietly replace it.
+    """
+    escalation_id = escalate(api, accounts, db_session)
+
+    first = answer(api, accounts, escalation_id)
+    second = answer(api, accounts, escalation_id, {"hr_reply": "Actually, ask your manager."})
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert db_session.scalars(select(Escalation)).one().hr_reply == "Yes - up to ten days, paid."
+
+
+def test_a_question_can_be_sent_again_once_hr_has_answered_it(api, accounts, db_session):
+    """Nothing re-opens an escalation; this is the way back instead.
+
+    The reply the employee read stays where it was, and the new question
+    arrives in the inbox as a new row rather than as an edit to the old
+    one.
+    """
+    chat_log = _chat(db_session, accounts["employee"])
+    first = send(api, accounts, chat_log.id).json()["id"]
+    answer(api, accounts, first)
+
+    again = send(api, accounts, chat_log.id)
+
+    assert again.status_code == 201
+    assert again.json()["id"] != first
+    assert [row["status"] for row in listing(api, accounts, "hr").json()] == ["open", "resolved"]
+
+
+def test_the_reply_endpoint_is_behind_auth_check(api, accounts, db_session):
+    escalation_id = escalate(api, accounts, db_session)
+
+    assert api.patch(f"{ESCALATIONS}/{escalation_id}", json={"hr_reply": "Yes."}).status_code == 401
+
+
+def test_replying_with_a_token_for_an_account_that_is_gone_is_refused(api, accounts, db_session):
+    """TD-19: the token is signed and valid, and `resolved_by_id` points
+    at `users` - a reply from an account that is gone would fail on the
+    foreign key, far less legibly than this."""
+    escalation_id = escalate(api, accounts, db_session)
+    gone = issue_token(9999, email="gone@example.com", full_name="Gone", role="hr_administrator")
+
+    response = api.patch(
+        f"{ESCALATIONS}/{escalation_id}",
+        json={"hr_reply": "Yes."},
+        headers={"Authorization": f"{BEARER} {gone}"},
+    )
+
+    assert response.status_code == 401
+    assert db_session.scalars(select(Escalation)).one().status == "open"
+
+
+def test_nothing_is_saved_when_the_reply_cannot_be_committed(
+    api, accounts, db_session, monkeypatch
+):
+    escalation_id = escalate(api, accounts, db_session)
+
+    def explode():
+        raise OperationalError("COMMIT", {}, Exception("the database went away"))
+
+    monkeypatch.setattr(db_session, "commit", explode)
+
+    response = answer(api, accounts, escalation_id)
+
+    assert response.status_code == 500
+    monkeypatch.undo()
+    unchanged = db_session.scalars(select(Escalation)).one()
+    assert unchanged.status == "open"
+    assert unchanged.hr_reply is None

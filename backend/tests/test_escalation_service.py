@@ -1,4 +1,4 @@
-"""The Escalation Service on its own (ON-20, E1 to E2).
+"""The Escalation Service on its own (ON-20 and ON-21, E1 to E3).
 
 `test_escalations_api.py` drives this through HTTP, which is the right
 way to test the endpoint and the wrong way to test the service: the
@@ -10,15 +10,32 @@ through the API and die here.
 The transaction boundary is the point. The service flushes and the
 caller commits, because the caller is mid-request and is the only thing
 that knows whether the whole of it succeeded.
+
+ON-21 adds reading and resolving. Two things about those are invisible
+from the endpoint as well: the order the queue comes back in, which HTTP
+tests would only ever see with a handful of rows written in the same
+second, and that a refused second reply leaves the first one exactly
+where it was.
 """
 
 from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 
 from app.db.models import ChatLog, Escalation, User
-from app.services.escalations import NoSuchAnswer, NotAFallback, open_escalation
+from app.services.escalations.service import (
+    AlreadyAnswered,
+    NoSuchAnswer,
+    NoSuchEscalation,
+    NotAFallback,
+    escalations_of,
+    inbox,
+    open_escalation,
+    resolve_escalation,
+)
 
 FALLBACK_ANSWER = "I could not find an answer to that in the approved HR documents."
 
@@ -29,6 +46,9 @@ def people(db_session) -> dict[str, User]:
     for key, email, role in (
         ("employee", "alex@example.com", "employee"),
         ("colleague", "sam@example.com", "employee"),
+        # Third, so `resolved_by_id` is never the first row in the table
+        # and a hard-coded 1 cannot read as correct.
+        ("hr", "jordan@example.com", "hr_administrator"),
     ):
         user = User(
             email=email,
@@ -209,3 +229,275 @@ def test_nothing_is_written_when_it_is_refused(db_session, people):
         open_escalation(db_session, user_id=people["employee"].id, chat_log_id=answered.id)
 
     assert db_session.scalars(select(Escalation)).all() == []
+
+
+# --- reading: who gets which rows (ON-21 and ON-22, E3 and E4) --------------
+
+
+def _escalation(
+    db_session,
+    owner: User,
+    *,
+    question: str = "Am I paid for jury duty?",
+    status: str = "open",
+    hr_reply: str | None = None,
+    minutes_ago: int = 0,
+) -> Escalation:
+    """An escalation straight into the table.
+
+    `created_at` is written explicitly rather than left to the database:
+    its default is the server's clock, SQLite resolves that to the
+    second, and rows written inside one test would all share a timestamp
+    - so an ordering test would pass whatever the service ordered by.
+    """
+    escalation = Escalation(
+        user_id=owner.id,
+        question=question,
+        status=status,
+        hr_reply=hr_reply,
+        created_at=datetime.now(UTC) - timedelta(minutes=minutes_ago),
+    )
+    db_session.add(escalation)
+    db_session.commit()
+    return escalation
+
+
+def test_the_inbox_holds_every_employees_questions(db_session, people):
+    """E3: "the HR administrator sees it in the HR Inbox"."""
+    _escalation(db_session, people["employee"], question="Am I paid for jury duty?")
+    _escalation(db_session, people["colleague"], question="Is my probation over?")
+
+    questions = [row.escalation.question for row in inbox(db_session)]
+
+    assert sorted(questions) == ["Am I paid for jury duty?", "Is my probation over?"]
+
+
+def test_the_inbox_says_who_asked(db_session, people):
+    """Asserted with the colleague, who is not the first row in `users`.
+
+    Half the questions in an inbox cannot be answered without knowing
+    whose they are, and a service that returned the wrong person's name
+    would be worse than one that returned none.
+    """
+    _escalation(db_session, people["colleague"], question="Is my probation over?")
+
+    row = inbox(db_session)[0]
+
+    assert people["colleague"].id != 1, "the fixture stopped making this test meaningful"
+    assert row.asked_by.id == people["colleague"].id
+    assert row.asked_by.full_name == people["colleague"].full_name
+
+
+def test_the_inbox_keeps_the_ones_hr_has_already_answered(db_session, people):
+    """An inbox that hid them would hide HR's own replies from HR."""
+    _escalation(db_session, people["employee"], status="resolved", hr_reply="Yes, ten days.")
+
+    rows = inbox(db_session)
+
+    assert [row.escalation.status for row in rows] == ["resolved"]
+    assert rows[0].escalation.hr_reply == "Yes, ten days."
+
+
+def test_one_person_gets_their_own_escalations_only(db_session, people):
+    """The sharpest rule in ON-21, at the layer that enforces it.
+
+    Auth Check guards routes and not rows (TD-21), and the GET is open to
+    both roles, so this `where` clause is the whole of the promise that
+    an employee never reads a colleague's question.
+    """
+    mine = _escalation(db_session, people["employee"], question="Am I paid for jury duty?")
+    _escalation(db_session, people["colleague"], question="Is my probation over?")
+
+    rows = escalations_of(db_session, people["employee"].id)
+
+    assert [row.escalation.id for row in rows] == [mine.id]
+    assert "Is my probation over?" not in [row.escalation.question for row in rows]
+
+
+def test_somebody_with_nothing_sent_gets_nothing(db_session, people):
+    _escalation(db_session, people["colleague"])
+
+    assert escalations_of(db_session, people["employee"].id) == []
+
+
+def test_open_questions_come_before_answered_ones(db_session, people):
+    """The inbox is a queue of people waiting, not a filing cabinet.
+
+    The resolved row is written *first* and dated *oldest*, so an
+    implementation that ordered by date alone, or by insertion, would put
+    it at the top.
+    """
+    answered = _escalation(
+        db_session, people["employee"], status="resolved", hr_reply="Yes.", minutes_ago=90
+    )
+    waiting = _escalation(db_session, people["employee"], minutes_ago=5)
+
+    assert [row.escalation.id for row in inbox(db_session)] == [waiting.id, answered.id]
+
+
+def test_the_longest_wait_is_at_the_top(db_session, people):
+    """Oldest first within the open ones: whoever has waited longest is
+    the next question to answer. Written newest-first, so insertion order
+    is the wrong answer."""
+    newest = _escalation(db_session, people["employee"], minutes_ago=1)
+    oldest = _escalation(db_session, people["employee"], minutes_ago=120)
+    middle = _escalation(db_session, people["employee"], minutes_ago=60)
+
+    assert [row.escalation.id for row in inbox(db_session)] == [oldest.id, middle.id, newest.id]
+
+
+def test_rows_written_in_the_same_moment_still_come_back_in_order(db_session, people):
+    """`created_at` is the database's clock and SQLite resolves it to the
+    second, so without the id as a tiebreaker the order of a burst of
+    escalations would be whatever the query planner felt like."""
+    first = _escalation(db_session, people["employee"], minutes_ago=0)
+    second = _escalation(db_session, people["employee"], minutes_ago=0)
+
+    ordered = [row.escalation.id for row in inbox(db_session)]
+
+    assert ordered == sorted([first.id, second.id])
+
+
+# --- resolving (ON-21, E3) -------------------------------------------------
+
+
+def test_a_reply_resolves_the_escalation(db_session, people):
+    waiting = _escalation(db_session, people["employee"])
+
+    answered = resolve_escalation(
+        db_session,
+        escalation_id=waiting.id,
+        hr_reply="Yes - up to ten days, paid.",
+        resolved_by_id=people["hr"].id,
+    )
+    db_session.commit()
+
+    assert answered.escalation.status == "resolved"
+    assert answered.escalation.hr_reply == "Yes - up to ten days, paid."
+    assert answered.escalation.resolved_at is not None
+
+
+def test_it_records_which_administrator_answered(db_session, people):
+    """Not the first row in `users`, so a hard-coded 1 fails here."""
+    waiting = _escalation(db_session, people["employee"])
+
+    resolve_escalation(
+        db_session, escalation_id=waiting.id, hr_reply="Yes.", resolved_by_id=people["hr"].id
+    )
+    db_session.commit()
+
+    assert people["hr"].id != 1, "the fixture stopped making this test meaningful"
+    assert db_session.scalars(select(Escalation)).one().resolved_by_id == people["hr"].id
+
+
+def test_the_resolved_time_carries_its_time_zone(db_session, people):
+    """A naive timestamp here is a time that means something different on
+    every machine that reads it, and the column was declared with a zone
+    for exactly that reason."""
+    waiting = _escalation(db_session, people["employee"])
+
+    answered = resolve_escalation(
+        db_session, escalation_id=waiting.id, hr_reply="Yes.", resolved_by_id=people["hr"].id
+    )
+
+    assert answered.escalation.resolved_at is not None
+    assert answered.escalation.resolved_at.tzinfo is not None
+
+
+def test_the_reply_comes_back_with_the_employee_who_asked(db_session, people):
+    """So the endpoint can answer with the same shape the list has."""
+    waiting = _escalation(db_session, people["colleague"])
+
+    answered = resolve_escalation(
+        db_session, escalation_id=waiting.id, hr_reply="Yes.", resolved_by_id=people["hr"].id
+    )
+
+    assert answered.asked_by.id == people["colleague"].id
+
+
+def test_the_reply_is_not_committed_here(db_session, people):
+    """Same boundary as `open_escalation`: the caller is mid-request."""
+    waiting = _escalation(db_session, people["employee"])
+
+    resolve_escalation(
+        db_session, escalation_id=waiting.id, hr_reply="Yes.", resolved_by_id=people["hr"].id
+    )
+    db_session.rollback()
+
+    unchanged = db_session.scalars(select(Escalation)).one()
+    assert unchanged.status == "open"
+    assert unchanged.hr_reply is None
+
+
+def test_an_escalation_that_does_not_exist_cannot_be_answered(db_session, people):
+    with pytest.raises(NoSuchEscalation):
+        resolve_escalation(
+            db_session, escalation_id=9999, hr_reply="Yes.", resolved_by_id=people["hr"].id
+        )
+
+
+def test_an_answered_question_is_not_answered_twice(db_session, people):
+    """Two administrators in the inbox at once, or one pressing twice.
+
+    The employee has already read the first reply (E4), so the second
+    must not quietly replace it.
+    """
+    waiting = _escalation(db_session, people["employee"])
+    resolve_escalation(
+        db_session,
+        escalation_id=waiting.id,
+        hr_reply="Yes - up to ten days, paid.",
+        resolved_by_id=people["hr"].id,
+    )
+    db_session.commit()
+
+    with pytest.raises(AlreadyAnswered):
+        resolve_escalation(
+            db_session,
+            escalation_id=waiting.id,
+            hr_reply="Actually, ask your manager.",
+            resolved_by_id=people["hr"].id,
+        )
+
+    assert db_session.scalars(select(Escalation)).one().hr_reply == "Yes - up to ten days, paid."
+
+
+def test_nothing_is_written_when_a_reply_is_refused(db_session, people):
+    answered = _escalation(
+        db_session, people["employee"], status="resolved", hr_reply="Yes, ten days."
+    )
+
+    with pytest.raises(AlreadyAnswered):
+        resolve_escalation(
+            db_session,
+            escalation_id=answered.id,
+            hr_reply="Something else entirely.",
+            resolved_by_id=people["hr"].id,
+        )
+    db_session.commit()
+
+    saved = db_session.scalars(select(Escalation)).one()
+    assert saved.hr_reply == "Yes, ten days."
+    assert saved.resolved_by_id is None
+
+
+def test_the_same_question_can_be_sent_again_after_it_was_answered(db_session, people):
+    """The way back for an employee, since nothing re-opens an escalation.
+
+    The first reply stays where it was read; the new question is a new
+    row in the inbox rather than an edit to the old one.
+    """
+    chat_log = _chat(db_session, people["employee"])
+    first = open_escalation(db_session, user_id=people["employee"].id, chat_log_id=chat_log.id)
+    db_session.commit()
+    resolve_escalation(
+        db_session, escalation_id=first.id, hr_reply="Yes.", resolved_by_id=people["hr"].id
+    )
+    db_session.commit()
+
+    again = open_escalation(db_session, user_id=people["employee"].id, chat_log_id=chat_log.id)
+    db_session.commit()
+
+    assert again.id != first.id
+    assert again.status == "open"
+    assert [row.escalation.status for row in inbox(db_session)] == ["open", "resolved"]
