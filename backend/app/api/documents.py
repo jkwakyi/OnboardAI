@@ -111,7 +111,8 @@ class DocumentListItem(DocumentResponse):
     specified as "The uploaded documents" and the only document-shaped
     data contract is "A PDF or TXT file uploaded by the HR administrator"
     - so inventing a vocabulary of processing states the backend never
-    reports would be inventing a field in the sense CLAUDE.md forbids.
+    reports would be inventing a field, which the working agreement for
+    this repository rules out.
 
     A section count is not that. Sections are a data contract of their
     own ("A piece of a document's extracted text") and the Main Database
