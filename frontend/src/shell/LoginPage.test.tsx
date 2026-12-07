@@ -7,6 +7,20 @@
  *
  * The one that matters most is the last test in the file. A password must
  * not end up anywhere it can be read back.
+ *
+ * Every test that starts a sign-in awaits the end of it (ON-79). A sign-in
+ * that resolves after its own test has finished still stores a token, and
+ * whether that write lands before or after the `afterEach` which clears
+ * storage is down to scheduling; a token that lands after it leaves the
+ * next test rendering as somebody already signed in, which is a login page
+ * that never appears.
+ *
+ * That ordering is read off the code, not measured: this file ran green 19
+ * times in a row before the awaits were added and 5 times after, so the
+ * leak was never reproduced here. A reviewer running the full suite did
+ * report one failure in this file. The awaits end each sign-in inside its
+ * own test either way, which is why they are here, and nobody should read
+ * them as a fault that was caught in the act.
  */
 import userEvent from '@testing-library/user-event'
 import { screen, waitFor } from '@testing-library/react'
@@ -97,10 +111,10 @@ describe('signing in', () => {
     expect(url).toMatch(/\/api\/auth\/login$/)
     expect(options.method).toBe('POST')
     expect(JSON.parse(options.body as string)).toEqual({ email: EMAIL, password: PASSWORD })
-    // The request having been made is not the end of the sign-in: the
+    // The request having been made is not the end of the sign-in: this
     // reply is a usable token, so the page still has a token to store and
-    // a page to go to. Waiting for that here keeps the write inside this
-    // test rather than in whichever one runs next.
+    // a page to go to. Awaiting it keeps that work inside this test - see
+    // the file header for what is and is not known about it.
     await screen.findByRole('heading', { name: 'Chat' })
   })
 
@@ -269,13 +283,8 @@ describe('when signing in does not work', () => {
     )
 
     // And the sign-in that releases finishes here, inside the test that
-    // started it. Resolving the fetch hands the page a usable token, which
-    // it stores and then navigates on; left un-awaited that work runs after
-    // this test has ended, and whether it lands before or after the
-    // `afterEach` that clears storage is down to scheduling. A token that
-    // lands after it leaves the next test rendering as somebody already
-    // signed in, which is a login page that never appears and an
-    // assertion about a field that is not there.
+    // started it: resolving the fetch hands the page a usable token, which
+    // it stores and then navigates on - see the file header.
     await screen.findByRole('heading', { name: 'Chat' })
   })
 })
