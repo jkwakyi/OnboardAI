@@ -11,12 +11,12 @@
  *
  * **The upload has two halves, and only the first has a percentage.**
  * The progress number is bytes leaving the browser. When it reaches 100
- * the server has not finished: it then extracts the document's text and
- * splits it into sections before it answers (U2 to U3, synchronously, by
- * ON-39's design — and it discards the whole upload if that second half
- * fails). A bar parked at 100% while the server works reads as a hung
- * page, so this says "Reading the document" instead and stops claiming a
- * number it does not have.
+ * the server has not finished: it then extracts the document's text,
+ * splits it into sections and turns those into vectors before it answers
+ * (U2 to U4, synchronously, by ON-39's and ON-41's design — and it
+ * discards the whole upload if any of that fails). A bar parked at 100%
+ * while the server works reads as a hung page, so this says "Reading the
+ * document" instead and stops claiming a number it does not have.
  *
  * **The pill is the upload's state, not the document's.** The Interface
  * Contracts define no status field for a document — `GET /api/documents`
@@ -53,7 +53,7 @@ type Upload =
   | { phase: 'chosen'; file: File }
   /** `percent` is null when the browser cannot measure the body. */
   | { phase: 'sending'; file: File; percent: number | null }
-  /** Every byte is up; the server is extracting the text. */
+  /** Every byte is up; the server is reading and indexing the document. */
   | { phase: 'reading'; file: File }
   | { phase: 'done'; document: UploadedDocument }
   | { phase: 'failed'; file: File; message: string; canRetry: boolean }
@@ -70,8 +70,10 @@ export function canRetry(failure: unknown): boolean {
   if (failure instanceof NetworkError) return true
   if (failure instanceof ApiError) {
     // 413 too large, 415 wrong type, 422 nothing readable in it, 400
-    // empty or unnamed: all properties of this file.
-    return ![400, 413, 415, 422].includes(failure.status)
+    // empty or unnamed: all properties of this file. 409 is this file
+    // too — it is already uploaded (ON-74), and sending it again gets
+    // the same answer for as long as the first copy is there.
+    return ![400, 409, 413, 415, 422].includes(failure.status)
   }
   return false
 }
@@ -81,11 +83,19 @@ export const SUCCESS_TITLE = 'Document saved'
 /**
  * What a successful upload actually achieved, said plainly.
  *
- * It does *not* say the document is searchable, because it is not yet:
- * turning its sections into vectors is U4, which is ON-41, which is
- * waiting on the Embedding API key (ON-10). Telling an HR administrator
- * their policy is now answerable when no question can reach it would be
- * the most useful-sounding lie this page could tell.
+ * It says the sections can now be found, because now they can: the
+ * server turns them into vectors and stores them before it answers at
+ * all (U4, ON-41, with the Embedding API key settled in ON-10), so a 201
+ * means the vectors are in the Vector Database and an employee's question
+ * can reach them. An earlier version of this said the opposite — U4 did
+ * not exist yet — and once it did, the careful wording became the lie it
+ * had been written to avoid: an HR administrator reading it would go and
+ * re-upload a document that was already answerable.
+ *
+ * What it still does not claim is that this document will be *cited*.
+ * Retrieval returns the top 5 sections closest to a question, so whether
+ * these are among them depends on the question. "Can be found" is as far
+ * as an upload goes.
  */
 export const SUCCESS_DETAIL =
   'The file is stored, its text has been read and split into sections, and those sections can now be found when an employee asks a question.'

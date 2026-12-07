@@ -15,13 +15,20 @@ import urllib.request
 import pytest
 
 from app.config import Settings
+from app.services.embedding.client import embed_question
 from app.services.embedding.hosted import (
+    ATTEMPTS,
+    RETRY_PAUSES_SECONDS,
     HostedEmbeddingClient,
     batched,
+    error_codes,
     read_embeddings,
     redact,
+    retrying_for_upload,
 )
+from app.services.embedding.mock import MockEmbedder
 from app.services.embedding.provider import EmbeddingError
+from app.services.embedding.selection import get_provider
 
 KEY = "sk-test-not-a-real-key"
 
@@ -82,8 +89,50 @@ def http_error(code: int, body: str) -> urllib.error.HTTPError:
     )
 
 
-def client_with(transport, **overrides) -> HostedEmbeddingClient:
-    return HostedEmbeddingClient(settings_for(**overrides), send=transport)
+def http_errors(code: int, body: str, times: int) -> list[urllib.error.HTTPError]:
+    """`times` separate refusals, each with a body of its own.
+
+    Never `[http_error(code, body)] * times`. That is one object handed
+    out repeatedly, and its body is a stream the client reads once - so
+    the second attempt would be classified on an empty body and a test
+    about which 429 it was would pass for the wrong reason. It did:
+    writing `* ATTEMPTS` is how the "a rate limit says it was the rate
+    limit" test first went green.
+    """
+    return [http_error(code, body) for _ in range(times)]
+
+
+class Pauses:
+    """The injected sleep, which records instead of waiting.
+
+    The retry loop runs inside the upload request an HR administrator is
+    waiting on, so the pauses are real seconds in production. A test that
+    actually slept them would add 1.5 seconds per exhausted-retry case and
+    would be timing-dependent for nothing: what matters is how long it
+    asked to wait, which is exactly what this records.
+    """
+
+    def __init__(self) -> None:
+        self.seconds: list[float] = []
+
+    def __call__(self, seconds: float) -> None:
+        self.seconds.append(seconds)
+
+
+def client_with(transport, pauses=None, **overrides) -> HostedEmbeddingClient:
+    """The client as `get_provider` builds it: one attempt per batch.
+
+    This is what the question path gets (step 2 of the ask flow), so the
+    tests that use it are also the tests that a question is not retried.
+    """
+    return HostedEmbeddingClient(
+        settings_for(**overrides), send=transport, sleep=pauses or Pauses()
+    )
+
+
+def upload_client_with(transport, pauses=None, **overrides) -> HostedEmbeddingClient:
+    """The client as an upload gets it (ON-74): a hiccup is sent again."""
+    return client_with(transport, pauses, **overrides).for_upload()
 
 
 # --- the request -------------------------------------------------------
@@ -171,6 +220,17 @@ def test_one_failed_batch_fails_the_whole_call():
     # short list silently matched against the wrong sections.
     sent = Recorder(replies=[payload([[1.0, 1.0, 1.0]]), http_error(500, "boom")])
     client = client_with(sent, embedding_batch_size=1)
+
+    with pytest.raises(EmbeddingError):
+        client.embed(["a", "b"])
+
+
+def test_one_failed_batch_fails_the_whole_upload_too():
+    # The same, for the client that retries: the second batch fails every
+    # attempt it is given, so the retries are spent rather than skipped,
+    # and what the caller gets is still a failure rather than one vector.
+    sent = Recorder(replies=[payload([[1.0, 1.0, 1.0]]), *http_errors(500, "boom", ATTEMPTS)])
+    client = upload_client_with(sent, embedding_batch_size=1)
 
     with pytest.raises(EmbeddingError):
         client.embed(["a", "b"])
@@ -328,12 +388,358 @@ def test_an_unreachable_provider_is_reported_as_unreachable():
         client.embed(["hello"])
 
 
+def test_an_outage_that_outlasts_an_uploads_retries_is_still_named_as_one():
+    sent = Recorder(replies=[urllib.error.URLError("no route to host")] * ATTEMPTS)
+    client = upload_client_with(sent)
+
+    with pytest.raises(EmbeddingError, match="could not reach"):
+        client.embed(["hello"])
+
+
 def test_a_timeout_names_the_limit_it_passed():
     sent = Recorder(replies=[TimeoutError()])
     client = client_with(sent)
 
     with pytest.raises(EmbeddingError, match="within 9.5 seconds"):
         client.embed(["hello"])
+
+
+# --- a hiccup does not cost the upload (ON-74) -------------------------
+#
+# Before this, one 500 from the provider threw away a document that was
+# fine and sent an HR administrator back to the Admin Upload Page to do
+# the whole upload again. These are the tests for the split: which path
+# retries at all, what is worth sending again, what is not, and the fact
+# that a retried batch still produces a complete set of vectors rather
+# than a short one.
+
+
+def test_a_transient_failure_still_produces_a_complete_upload():
+    # The whole point of the retry. Three sections, the middle batch
+    # fails once, and the caller must still get three vectors in the
+    # order it asked for them - a short or reordered list is what
+    # attaches a vector to the wrong section.
+    pauses = Pauses()
+    sent = Recorder(
+        replies=[
+            payload([[1.0, 1.0, 1.0]]),
+            http_error(503, "upstream hiccup"),
+            payload([[2.0, 2.0, 2.0]]),
+            payload([[3.0, 3.0, 3.0]]),
+        ]
+    )
+
+    vectors = upload_client_with(sent, pauses, embedding_batch_size=1).embed(["a", "b", "c"])
+
+    assert vectors == [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0]]
+    assert len(sent.requests) == 4
+    assert pauses.seconds == [RETRY_PAUSES_SECONDS[0]]
+
+
+def test_a_failed_batch_is_retried_twice_before_the_upload_is_abandoned():
+    pauses = Pauses()
+    sent = Recorder(replies=http_errors(503, "still down", ATTEMPTS))
+    client = upload_client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    assert len(sent.requests) == ATTEMPTS == 3
+    assert pauses.seconds == list(RETRY_PAUSES_SECONDS)
+    # Which it was: a provider that broke three times running is a
+    # different thing to look at from a key that will never work.
+    assert f"{ATTEMPTS} times" in str(refused.value)
+
+
+def test_the_retried_batch_is_the_same_request():
+    # A retry that sent different texts would embed the wrong sections.
+    sent = Recorder(replies=[http_error(500, "boom"), payload([[1.0, 1.0, 1.0]])])
+
+    upload_client_with(sent).embed(["the one section"])
+
+    assert sent.bodies[0] == sent.bodies[1]
+    assert sent.bodies[1]["input"] == ["the one section"]
+
+
+def test_a_timeout_is_tried_again():
+    sent = Recorder(replies=[TimeoutError(), payload([[1.0, 1.0, 1.0]])])
+
+    assert upload_client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+def test_an_unreachable_provider_is_tried_again():
+    sent = Recorder(replies=[urllib.error.URLError("connection reset"), payload([[1.0, 1.0, 1.0]])])
+
+    assert upload_client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+def test_a_rate_limit_is_tried_again():
+    # A 429 that is a rate limit clears in a moment, which is the one
+    # thing a short pause is for.
+    sent = Recorder(
+        replies=[
+            http_error(429, '{"error": {"code": "rate_limit_exceeded"}}'),
+            payload([[1.0, 1.0, 1.0]]),
+        ]
+    )
+
+    assert upload_client_with(sent).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+
+
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (401, '{"error": "invalid_api_key"}'),
+        (403, '{"error": "forbidden"}'),
+        (400, '{"error": "input is too long"}'),
+        (404, '{"error": "no such model"}'),
+        # The real one on this project: the key is valid and the account
+        # is empty. Retrying spends two pauses to be told the same thing.
+        (429, '{"error": {"code": "credit_balance_exhausted"}}'),
+        (429, '{"error": {"code": "insufficient_quota"}}'),
+        # OpenAI's actual body, where the code is in `type` as well and
+        # the prose happens to be about quota.
+        (
+            429,
+            '{"error": {"message": "You exceeded your current quota.", '
+            '"type": "insufficient_quota", "param": null, "code": "insufficient_quota"}}',
+        ),
+    ],
+)
+def test_a_permanent_failure_is_not_retried(code, body):
+    pauses = Pauses()
+    sent = Recorder(replies=[http_error(code, body)])
+    client = upload_client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError):
+        client.embed(["hello"])
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The reason the markers are matched against the code fields and
+        # not the whole body: every one of these is a failure that would
+        # have cleared, and every one of them mentions billing or credit
+        # somewhere a substring search would find it.
+        '{"error": {"type": "rate_limit_exceeded", "message": "Too many requests while '
+        'your billing plan is upgraded; please retry."}}',
+        '{"error": {"type": "server_error", "message": "The billing service is '
+        'temporarily unavailable."}}',
+        '{"error": {"type": "overloaded_error", "message": "Your credit balance is fine; '
+        'the model is busy."}}',
+        "429 Too Many Requests - see https://provider.test/docs/billing",
+    ],
+)
+def test_a_transient_failure_that_merely_mentions_billing_is_still_retried(body):
+    pauses = Pauses()
+    sent = Recorder(replies=[http_error(429, body), payload([[1.0, 1.0, 1.0]])])
+
+    assert upload_client_with(sent, pauses).embed(["hello"]) == [[1.0, 1.0, 1.0]]
+    assert len(sent.requests) == 2
+    assert pauses.seconds == [RETRY_PAUSES_SECONDS[0]]
+
+
+def test_an_empty_account_says_so_rather_than_blaming_the_rate_limit():
+    # The two 429s need different answers: one is "wait", the other is
+    # "add credit", and sending somebody to the wrong one of those costs
+    # an afternoon.
+    sent = Recorder(replies=[http_error(429, '{"error": {"code": "credit_balance_exhausted"}}')])
+    client = upload_client_with(sent)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    message = str(refused.value)
+    assert "out of credit" in message
+    assert "will not help" in message
+
+
+def test_a_rate_limit_that_never_clears_says_it_was_the_rate_limit():
+    sent = Recorder(
+        replies=http_errors(429, '{"error": {"code": "rate_limit_exceeded"}}', ATTEMPTS)
+    )
+    client = upload_client_with(sent)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    message = str(refused.value)
+    assert "rate limit" in message
+    assert "out of credit" not in message
+
+
+def test_a_429_with_no_code_in_it_names_both_possibilities():
+    # Nothing to go on, so neither may be asserted. Both are named,
+    # because an empty account is the expensive one to miss.
+    sent = Recorder(replies=http_errors(429, "slow down", ATTEMPTS))
+    client = upload_client_with(sent)
+
+    with pytest.raises(EmbeddingError) as refused:
+        client.embed(["hello"])
+
+    message = str(refused.value)
+    assert "rate limit" in message
+    assert "out of credit" in message
+    assert "no code was given" in message
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('{"error": {"code": "insufficient_quota"}}', {"insufficient_quota"}),
+        ('{"error": {"type": "rate_limit_exceeded"}}', {"rate_limit_exceeded"}),
+        ('{"error": "insufficient_quota"}', {"insufficient_quota"}),
+        ('{"type": "error", "error": {"type": "overloaded_error"}}', {"error", "overloaded_error"}),
+        ('{"code": "INSUFFICIENT_QUOTA"}', {"insufficient_quota"}),
+        # Nowhere a code lives, so nothing is read out of it.
+        ('{"error": {"message": "please check your billing settings"}}', set()),
+        ("not json at all", set()),
+        ("[1, 2, 3]", set()),
+        ('{"error": {"code": 429}}', set()),
+    ],
+)
+def test_error_codes_reads_only_the_fields_that_carry_a_code(body, expected):
+    assert error_codes(body) == expected
+
+
+def test_an_answer_that_makes_no_sense_is_not_retried():
+    # The request arrived and the provider answered; the answer being
+    # wrong is a provider behaving badly, not a hiccup, and sending the
+    # same batch again would only pay for the same bad answer twice.
+    pauses = Pauses()
+    sent = Recorder(replies=[payload([[1.0] * 768])])
+    client = upload_client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError, match="768"):
+        client.embed(["hello"])
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+def test_the_retry_does_not_sleep_by_accident_in_the_real_client():
+    # The default sleep is the real one, so a test that forgot to inject
+    # `Pauses` would be slow rather than silently sleeping nothing - and
+    # the application gets a real pause, which is the point of it.
+    import time
+
+    assert HostedEmbeddingClient(settings_for())._sleep is time.sleep
+
+
+# --- and the question path does not retry (ON-74, review finding 1) ----
+#
+# `embed` is shared: the same client embeds an uploaded document's
+# sections (U4) and an employee's question (step 2 of the ask flow). The
+# LLM Gateway gives the ask flow 20 seconds in total, so a retry on that
+# side spends the backoff making an employee wait longer for the same HR
+# fallback. The first round of ON-74 put the retry in the shared method
+# and nothing here caught it, which is why these are the tests that
+# matter most in this file.
+
+
+def test_a_failing_question_is_attempted_exactly_once():
+    """The test whose absence let the retry onto the ask flow.
+
+    Through `embed_question` itself rather than through `embed`, because
+    what has to hold is the behaviour of the call the Retrieval Service
+    makes - not the behaviour of a client a test chose to build.
+    """
+    pauses = Pauses()
+    sent = Recorder(replies=http_errors(503, "upstream hiccup", ATTEMPTS))
+
+    with pytest.raises(EmbeddingError, match="503"):
+        embed_question("how much parental leave do I get?", provider=client_with(sent, pauses))
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+@pytest.mark.parametrize(
+    "make_failure",
+    [
+        lambda: http_error(503, "upstream hiccup"),
+        lambda: http_error(429, '{"error": {"code": "rate_limit_exceeded"}}'),
+        lambda: urllib.error.URLError("connection reset"),
+        lambda: TimeoutError(),
+    ],
+    ids=["a 503", "a rate limit", "unreachable", "a timeout"],
+)
+def test_no_kind_of_transient_failure_is_retried_outside_an_upload(make_failure):
+    # A factory rather than the exception itself: parametrize values are
+    # built once at collection, and an HTTPError's body is read once.
+    pauses = Pauses()
+    sent = Recorder(replies=[make_failure(), payload([[1.0, 1.0, 1.0]])])
+    client = client_with(sent, pauses)
+
+    with pytest.raises(EmbeddingError):
+        client.embed(["hello"])
+
+    assert len(sent.requests) == 1
+    assert pauses.seconds == []
+
+
+def test_a_single_attempt_reports_the_failure_without_an_attempt_count():
+    # What it said before ON-74, unchanged: "tried 3 times" on the ask
+    # flow would be a claim about something that did not happen.
+    sent = Recorder(replies=[TimeoutError()])
+
+    with pytest.raises(EmbeddingError) as refused:
+        client_with(sent).embed(["hello"])
+
+    assert "times" not in str(refused.value)
+    assert "upload" not in str(refused.value)
+
+
+def test_the_provider_an_upload_asks_for_is_the_retrying_one():
+    pauses = Pauses()
+    sent = Recorder(replies=[http_error(503, "hiccup"), payload([[1.0, 1.0, 1.0]])])
+
+    provider = retrying_for_upload(client_with(sent, pauses))
+
+    assert provider.embed(["hello"]) == [[1.0, 1.0, 1.0]]
+    assert len(sent.requests) == 2
+
+
+def test_asking_for_the_upload_provider_does_not_change_the_one_it_was_given():
+    # A copy, not a flag flipped in place: one upload must not make a
+    # client that somebody else is holding start retrying.
+    sent = Recorder(replies=[http_error(503, "hiccup"), payload([[1.0, 1.0, 1.0]])])
+    question_client = client_with(sent)
+
+    question_client.for_upload()
+
+    with pytest.raises(EmbeddingError, match="503"):
+        question_client.embed(["hello"])
+    assert len(sent.requests) == 1
+
+
+def test_a_provider_that_is_not_this_client_is_handed_back_untouched():
+    # The Mock embeds in process and has nothing to have a hiccup over,
+    # so there is nothing to wrap and wrapping it would hide which
+    # provider an upload actually used.
+    mock = MockEmbedder(settings_for(embedding_provider="mock", embedding_dimensions=8))
+
+    assert retrying_for_upload(mock) is mock
+
+
+def test_an_upload_embeds_through_a_client_that_retries():
+    """The wiring, from the module the Documents API imports.
+
+    `get_provider` builds the plain client - one attempt - and
+    `retrying_for_upload` is the single place that turns the retry on, so
+    this is the pair of facts the endpoint depends on.
+    """
+    settings = settings_for()
+
+    chosen = get_provider(settings)
+
+    assert isinstance(chosen, HostedEmbeddingClient)
+    assert chosen._retry_transient is False
+    assert retrying_for_upload(chosen)._retry_transient is True
 
 
 # --- redaction ---------------------------------------------------------

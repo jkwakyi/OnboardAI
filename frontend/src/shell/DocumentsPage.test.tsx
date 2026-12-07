@@ -400,6 +400,26 @@ describe('when the server refuses it', () => {
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
   })
 
+  it('says a document is already uploaded, and does not offer to send it again', async () => {
+    // ON-74: the second copy is refused with a 409 rather than stored,
+    // because its sections would compete with the original's for the top
+    // 5 and crowd other documents out of the answer. Trying again with
+    // the same file gets the same answer, so there is nothing to retry.
+    open()
+    const xhr = await startUpload()
+
+    act(() => {
+      xhr.respond(409, {
+        detail:
+          '"handbook.pdf" has already been uploaded, so it was not stored again. ' +
+          'The copy that is already there has not been changed.',
+      })
+    })
+
+    expect(await screen.findByText(/already been uploaded/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument()
+  })
+
   it('offers a retry when the server merely broke', async () => {
     open()
     const xhr = await startUpload()
@@ -463,9 +483,12 @@ describe('when the server cannot be reached', () => {
 })
 
 describe('deciding whether a retry is worth offering', () => {
-  it.each([400, 413, 415, 422])('is pointless for %d, which is about the file', (status) => {
-    expect(canRetry(new ApiError(status, 'no'))).toBe(false)
-  })
+  it.each([400, 409, 413, 415, 422])(
+    'is pointless for %d, which is about the file',
+    (status) => {
+      expect(canRetry(new ApiError(status, 'no'))).toBe(false)
+    },
+  )
 
   it.each([429, 500, 502, 503])('is worth it for %d, which is about the server', (status) => {
     expect(canRetry(new ApiError(status, 'no'))).toBe(true)
