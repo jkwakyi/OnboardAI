@@ -28,9 +28,10 @@
       protection and reports need a response header from whatever host serves
       `dist/`.
 
-      `vite dev` serves this same policy with two holes in it - inline script
-      and inline style, which the dev server itself needs. `vite.config.ts`
-      says which and why. What ships is what is written here.
+      `vite dev` serves this same policy with three holes in it - inline
+      script, inline style, and a worker from a blob - each of which the dev
+      server itself needs. `vite.config.ts` lists them and says why. What
+      ships is what is written here.
     -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' http://localhost:8000; img-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'" />
     <title>OnboardAI</title>
