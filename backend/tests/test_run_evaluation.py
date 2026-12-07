@@ -11,6 +11,9 @@ tested here is every step between a retrieval score and that number:
   can be worked out by hand;
 * the citation match, which is the difference between "retrieval found
   the right section" and "the model used it";
+* what the Vector Database is asked for and how many sections reach the
+  prompt - `--retrieval-depth` has to arrive, and the contracts' top five
+  is what the model may be given however deep the query went;
 * and that importing the script neither reads a `.env` nor calls a
   provider.
 
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 
 import pytest
@@ -30,7 +34,7 @@ import pytest
 from app.config import REPO_ROOT
 from app.services.llm.gateway import Citation, GatewayResult
 from app.services.qa.controller import QAController
-from app.services.retrieval import RetrievedSection
+from app.services.retrieval import TOP_K, RetrievedSection
 
 SCRIPT_PATH = REPO_ROOT / "scripts" / "run_evaluation.py"
 
@@ -49,6 +53,89 @@ runner = _load_script()
 
 # --- importing it must be harmless --------------------------------------
 
+#: Imports the script in a fresh interpreter and reports what the import
+#: did to the environment. Two signals, because neither alone is enough:
+#:
+#: * `dotenv_calls` - `dotenv.load_dotenv` called while the module body
+#:   runs. This is the defect itself, and it shows up whether or not the
+#:   machine has a `.env` to read.
+#: * `names_added_or_changed` - what the import actually put into
+#:   `os.environ`. This is the symptom eleven other tests saw, and it is
+#:   live only where a `.env` exists, which is why it is the second
+#:   assertion and not the only one.
+#:
+#: It reports variable NAMES and never values: a leaked `.env` carries
+#: `AUTH_SECRET_KEY`, `EMBEDDING_API_KEY` and the seed passwords, and a
+#: failing test prints its output.
+_IMPORT_PROBE = """
+import importlib.util, json, os, sys
+
+calls = []
+try:
+    import dotenv
+except ImportError:
+    importable = False
+else:
+    importable = True
+    _real = dotenv.load_dotenv
+
+    def _recording_load(*args, **kwargs):
+        calls.append(True)
+        return _real(*args, **kwargs)
+
+    dotenv.load_dotenv = _recording_load
+
+before = dict(os.environ)
+spec = importlib.util.spec_from_file_location("run_evaluation_probe", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+after = dict(os.environ)
+
+print(json.dumps({
+    "dotenv_importable": importable,
+    "dotenv_calls": len(calls),
+    "names_added_or_changed": sorted(n for n in after if before.get(n) != after[n]),
+    "names_removed": sorted(n for n in before if n not in after),
+}))
+"""
+
+#: The child gets only what an interpreter needs to start, so nothing a
+#: `.env` would set is already in its environment. `load_dotenv` defaults
+#: to `override=False`, so a variable the parent already holds is left
+#: alone - which is exactly how the first version of this test came to
+#: pass with the bug in place.
+_PROBE_ENV_NAMES = (
+    "PATH",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "LANG",
+)
+
+
+def _import_in_a_fresh_interpreter() -> dict:
+    import os
+
+    env = {name: os.environ[name] for name in _PROBE_ENV_NAMES if name in os.environ}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    finished = subprocess.run(
+        [sys.executable, "-I", "-c", _IMPORT_PROBE, str(SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert finished.returncode == 0, (
+        f"importing the script failed outright:\n{finished.stdout}\n{finished.stderr}"
+    )
+    return json.loads(finished.stdout.strip().splitlines()[-1])
+
 
 def test_importing_the_script_reads_no_env_file():
     """The regression test for the bug `alpha_smoke_test.py` records.
@@ -58,12 +145,25 @@ def test_importing_the_script_reads_no_env_file():
     other test in the process and eleven of them failed - on configured
     machines only. This one keeps `load_dotenv` inside a function, and
     this is what holds it there.
-    """
-    import os
 
-    before = dict(os.environ)
-    _load_script()
-    assert dict(os.environ) == before
+    The import happens in a child interpreter with a bare environment,
+    and that is the whole point. Checking it in this process cannot work:
+    this module imports the script at its own top, before any test runs,
+    so a second import finds `.env`'s variables already set and
+    `load_dotenv`, which does not override by default, changes nothing. A
+    guard written that way holds with the bug restored, which was
+    measured rather than supposed.
+    """
+    probe = _import_in_a_fresh_interpreter()
+
+    assert probe["dotenv_calls"] == 0, (
+        "importing the script called load_dotenv; it belongs in load_environment, called from main"
+    )
+    assert probe["names_added_or_changed"] == []
+    assert probe["names_removed"] == []
+    # If this is ever False the first assertion above is vacuous, and the
+    # defect would instead surface as an ImportError from the probe.
+    assert probe["dotenv_importable"] is True
 
 
 def test_the_script_holds_no_settings_read_at_import_time():
@@ -492,6 +592,133 @@ def test_measure_one_records_a_correct_citation_as_correct(monkeypatch):
     )
     assert result.expected_rank == 1
     assert result.citation_correct is True
+
+
+# --- what the Vector Database is asked for, and what reaches the prompt --
+
+
+class _RecordingRetrieve:
+    """Stands in for `retrieve` and keeps what it was asked for.
+
+    It honours `limit` the way the real Retrieval Service does - the
+    Vector Database is asked for that many vectors and cannot return more
+    - because a stub that ignores `limit` makes the script's own `[:TOP_K]`
+    unreachable, and a slice that never cuts anything cannot be tested.
+    """
+
+    def __init__(self, sections):
+        self.sections = list(sections)
+        self.limits: list[int | None] = []
+
+    def __call__(self, question, session, limit=None):
+        self.limits.append(limit)
+        return self.sections if limit is None else self.sections[:limit]
+
+
+def _ten_sections() -> list:
+    """Ten retrievable sections, descending, all in one document.
+
+    More than `TOP_K`, so what the script keeps is visible: the headings
+    are 6.1 to 6.10 in order, and the scores fall, so both the count and
+    the identity of the five that survive can be asserted.
+    """
+    return [
+        _section(
+            0.90 - index * 0.01,
+            heading=f"6.{index + 1} SECTION {index + 1}",
+            document="06-code-of-conduct.pdf",
+        )
+        for index in range(10)
+    ]
+
+
+class _CountingGateway:
+    """Records how many sections each prompt carried."""
+
+    last_prompt_headings: list[str] = []
+
+    def __init__(self, provider):
+        pass
+
+    def answer(self, question, prompt_sections):
+        type(self).last_prompt_headings = [s.heading for s in prompt_sections]
+        return GatewayResult(answer="an answer", citations=[], fallback=False)
+
+
+def _measure_with(monkeypatch, retrieve, *, depth=None):
+    monkeypatch.setattr("app.services.retrieval.retrieve", retrieve)
+    monkeypatch.setattr("app.services.llm.gateway.LLMGateway", _CountingGateway)
+    monkeypatch.setattr("app.services.llm.get_provider", lambda *a, **k: object())
+    _CountingGateway.last_prompt_headings = []
+    return runner.measure_one(
+        {
+            "id": "EVAL-13",
+            "question": "What counts as a conflict of interest?",
+            "answerable": True,
+            "source_section": "6.6",
+            "source_document": "06-code-of-conduct.txt",
+        },
+        session=None,
+        ask_the_model=True,
+        depth=depth,
+    )
+
+
+def test_the_contracts_fix_retrieval_at_five():
+    """The number the two tests below are about, named once."""
+    assert TOP_K == 5
+
+
+def test_measure_one_asks_for_the_contractual_five_when_no_depth_is_given(monkeypatch):
+    """No `--retrieval-depth` must mean the query the shipped system makes.
+
+    The script's default is the contractual depth, so an ordinary
+    measurement run measures the system rather than a deeper variant of
+    it. Nothing else in the suite looks at the argument `retrieve` is
+    given, so this is the only thing standing between "the default is
+    five" and a silent change to it.
+    """
+    retrieve = _RecordingRetrieve(_ten_sections())
+
+    result = _measure_with(monkeypatch, retrieve)
+
+    assert retrieve.limits == [TOP_K]
+    assert len(result.retrieved) == TOP_K
+    assert len(_CountingGateway.last_prompt_headings) == TOP_K
+
+
+def test_retrieval_depth_queries_deeper_and_still_keeps_only_the_top_five(monkeypatch):
+    """`--retrieval-depth 10` changes the query, never the prompt's size.
+
+    Two separate things, and each has defeated a test here: the depth has
+    to reach `retrieve`, and the ten sections it can then return have to
+    be cut back to the contractual five before the prompt is built. A
+    measurement that fed ten sections to the model would not be measuring
+    the shipped pipeline at all.
+    """
+    retrieve = _RecordingRetrieve(_ten_sections())
+
+    result = _measure_with(monkeypatch, retrieve, depth=10)
+
+    assert retrieve.limits == [10], "the depth never reached the Retrieval Service"
+    assert [ref.heading for ref in result.retrieved] == [
+        "6.1 SECTION 1",
+        "6.2 SECTION 2",
+        "6.3 SECTION 3",
+        "6.4 SECTION 4",
+        "6.5 SECTION 5",
+    ]
+    assert _CountingGateway.last_prompt_headings == [
+        "6.1 SECTION 1",
+        "6.2 SECTION 2",
+        "6.3 SECTION 3",
+        "6.4 SECTION 4",
+        "6.5 SECTION 5",
+    ]
+    assert result.top_score == pytest.approx(0.90)
+    # The expected section was retrieved sixth and then cut, which is a
+    # retrieval miss and must be recorded as one rather than as a rank.
+    assert result.expected_rank is None
 
 
 def test_measure_one_never_asks_the_model_in_retrieval_only_mode(monkeypatch):
