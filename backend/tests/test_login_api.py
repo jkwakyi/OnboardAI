@@ -229,8 +229,8 @@ def test_a_successful_login_clears_the_count(api):
         == 200
     )
 
-    # The ten previous failures are forgotten, so there is a full allowance
-    # again rather than one attempt left.
+    # The nine previous failures are forgotten, so there is a full
+    # allowance again rather than the one attempt that was left.
     for _ in range(10):
         assert (
             api.post(LOGIN, json={"email": EMPLOYEE_EMAIL, "password": "wrong"}).status_code == 401
@@ -464,6 +464,28 @@ def test_the_owner_logging_in_clears_the_ceiling_on_their_address(api_app):
     assert guess(client_from(api_app, "203.0.113.90"), HR_EMAIL, times=TIGHT) == 401
 
     assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
+
+
+def test_the_owners_login_does_not_hand_a_stranger_a_fresh_allowance(api_app):
+    """Forgiving the address ceiling is not an exemption for the guesser.
+
+    This is the half that makes clearing an aggregate counter defensible.
+    A success forgets the address's ceiling and the pair that proved it,
+    and it leaves the pair counters of every *other* client at that
+    address standing - so a stranger who has already spent their ten
+    guesses at hr@ is still refused after HR signs in. The thing that caps
+    one client's contribution to the ceiling survives the clear, which is
+    why the clear cannot widen the lockout it exists to prevent.
+    """
+    stranger = client_from(api_app, STRANGER)
+
+    assert guess(stranger, HR_EMAIL, times=TIGHT) == 401
+    assert guess(stranger, HR_EMAIL) == 429
+
+    hr = client_from(api_app, HR_MACHINE)
+    assert hr.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
+
+    assert guess(stranger, HR_EMAIL) == 429
 
 
 # --- what a refused password costs (ON-73) -----------------------------

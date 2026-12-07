@@ -43,10 +43,14 @@ _settings = get_settings()
 
 # Three counters on the same request, and only one of them is tight:
 #
-# * the pair - one client guessing at one address. The TIGHT limit, and the
-#   only counter a successful login forgets.
+# * the pair - one client guessing at one address. The TIGHT limit.
 # * the client - one machine, whatever address it is aiming at. A ceiling.
 # * the address - every client at once. A ceiling.
+#
+# A successful login forgets two of the three - the pair, and the address
+# ceiling - and leaves the client's ceiling standing. Why forgiving an
+# aggregate counter is safe here, and why forgiving the client's would not
+# be, is at the end of `login`.
 #
 # Which counter gets the tight limit is decided by who a lockout hurts.
 # Spending a pair's allowance refuses that one machine at that one address
@@ -58,14 +62,15 @@ _settings = get_settings()
 # wrong guesses from anybody at all keep the HR administrator out of their
 # own system for a quarter of an hour.
 #
-# The pair counter matters because of `clear`, below. The first attempt at
-# this ticket dropped it, reasoning that a pair's failures can never
-# outnumber its client's - true only of counters that nobody resets. A
-# successful login used to reset the client's, every employee has an
-# account, and the attacker chooses when to succeed: nine wrong guesses at
-# hr@, one real login to their own account to hand the client counter back,
-# eleven times round. That put the full hundred failures on HR's address
-# from a single machine and HR's own password came back 429.
+# The pair counter matters because of what a success clears, below. The
+# first attempt at this ticket dropped it, reasoning that a pair's
+# failures can never outnumber its client's - true only of counters that
+# nobody resets. A successful login used to reset the client's, every
+# employee has an account, and the attacker chooses when to succeed: nine
+# wrong guesses at hr@, one real login to their own account to hand the
+# client counter back, eleven times round. That put the full hundred
+# failures on HR's address from a single machine and HR's own password
+# came back 429.
 #
 # What the pair counter does is cap one client's contribution to the
 # address ceiling at the tight limit, and it can only do that because
@@ -172,8 +177,9 @@ class _Counters(NamedTuple):
     first, so a caller who has spent their own allowance at this address is
     told so by their own counter rather than by one that strangers share.
 
-    `forgiven` is the subset a successful login clears, and it is
-    deliberately not all of them - see `login`.
+    `forgiven` is the subset a successful login clears: the pair and the
+    address ceiling, but never the client's ceiling - see `login` for why
+    each one falls where it does.
     """
 
     pair: tuple[str, int]
@@ -246,12 +252,25 @@ def login(
             detail=CREDENTIALS_REJECTED,
         )
 
-    # A success forgets what it proves, and nothing else. Holding this
-    # address's password says the failures at this address from this
-    # machine were typos, and it says the same about the address's own
-    # ceiling: the owner is at the keyboard, so whatever failed there
-    # before either was noise or was a guesser who never got in. Neither
-    # key can be cleared without the password, so neither is a lever.
+    # Two of the three counters are forgiven: this pair, and the address's
+    # own ceiling. Holding this address's password says the failures at
+    # this address from this machine were typos, and it says the same about
+    # the address's ceiling - the owner is at the keyboard, so whatever
+    # failed there before either was noise or was a guesser who never got
+    # in.
+    #
+    # Forgiving an aggregate counter wants justifying rather than
+    # asserting, so: clearing the address ceiling cannot widen the attack
+    # this ticket is about. It subtracts from a counter whose only job is
+    # to refuse strangers, and it takes the address's password, which is
+    # the thing a guesser does not have. It leaves every pair counter
+    # standing, so each client that was already at the tight limit stays
+    # refused and gains nothing from the owner signing in. And it is out of
+    # reach exactly when the lockout has happened: once the ceiling is
+    # spent the owner's own login is refused by it before the password is
+    # ever checked, so this clear helps the owner below the ceiling and
+    # does nothing at all above it. What stops the ceiling being reached is
+    # the pair counter capping each client, not this clear.
     #
     # The client's ceiling is NOT forgiven. A success at one address says
     # nothing about the failures this machine aimed at other addresses, and
