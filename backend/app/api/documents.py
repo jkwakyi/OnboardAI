@@ -10,7 +10,23 @@ the text is extracted and split into sections (ON-40, U3), and the sections
 are embedded and stored in the Vector Database (ON-41, U4). All four happen
 before the response, because the contracts draw them as one flow and
 because an HR administrator who is told the upload worked should be told at
-the same moment if it did not. GET and DELETE are ON-43.
+the same moment if it did not.
+
+GET and DELETE are ON-16, and they are the other half of the same promise.
+Until they existed an HR administrator could add to the knowledge base and
+never see what was in it or take anything out of it, so a document uploaded
+by mistake stayed answerable for good.
+
+Deleting removes a document from both stores
+--------------------------------------------
+"Removes one document" is two removals, because a document lives in two
+places: its row and sections in the Main Database, and its section vectors
+in the Vector Database. The vectors are the half retrieval actually
+searches, so a row deleted on its own would leave the withdrawn policy
+still being found - and then, with no section row to read the text from,
+cited as nothing at all. `delete_document` below therefore goes to the
+Vector Database first and refuses the whole request if that fails; the
+reasoning for that order is on the function.
 """
 
 from __future__ import annotations
@@ -21,14 +37,15 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.auth_check import current_claims
 from app.config import get_settings
-from app.db.models import Document, User
+from app.db.models import Document, Section, User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
 from app.services.documents import (
@@ -78,6 +95,43 @@ class DocumentResponse(BaseModel):
     content_type: str
     size_bytes: int
     uploaded_at: datetime
+
+
+class DocumentListItem(DocumentResponse):
+    """A document as `GET /api/documents` lists it.
+
+    Everything `DocumentResponse` carries, plus how many sections the
+    document was split into.
+
+    Why `section_count` and not a status
+    ------------------------------------
+    The Admin Upload Page shows a status beside each document, and the
+    honest thing to put there is whether the document is findable at all.
+    The contracts define no status field for a document - the endpoint is
+    specified as "The uploaded documents" and the only document-shaped
+    data contract is "A PDF or TXT file uploaded by the HR administrator"
+    - so inventing a vocabulary of processing states the backend never
+    reports would be inventing a field in the sense CLAUDE.md forbids.
+
+    A section count is not that. Sections are a data contract of their
+    own ("A piece of a document's extracted text") and the Main Database
+    already holds them; this is a count of rows that exist, which the page
+    can turn into the one distinction it can honestly draw: a document
+    with sections can be retrieved, a document with none cannot.
+
+    It should always be positive, because POST discards an upload whose
+    text could not be split (U3) or embedded (U4) before it answers. Zero
+    means the two halves have drifted apart - which is what TD-28 says can
+    happen - and that is exactly the case worth being able to see on the
+    page rather than in a log nobody is reading.
+
+    Subclassed rather than added to `DocumentResponse` so POST's response
+    keeps the shape it has had since ON-39. The upload has just counted its
+    own sections and says so in the log; a field that only the list needs
+    belongs only on the list.
+    """
+
+    section_count: int
 
 
 @router.post(
@@ -209,6 +263,200 @@ def upload_document(
         embedded,
     )
     return document
+
+
+@router.get(
+    "",
+    response_model=list[DocumentListItem],
+    summary="The uploaded documents",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"description": "No token, or the account is gone."},
+        status.HTTP_403_FORBIDDEN: {"description": "Only an HR administrator may list them."},
+    },
+)
+def list_documents(
+    session: Annotated[Session, Depends(get_session)],
+    claims: Annotated[TokenClaims, Depends(current_claims)],
+) -> list[DocumentListItem]:
+    """Every uploaded document, newest first.
+
+    A bare array rather than an object wrapping one, for the reason the
+    Escalations API gives: the contracts describe this endpoint as "The
+    uploaded documents" and name no count, no page and no cursor, so an
+    envelope would have nothing to carry and inventing one would be
+    inventing a field.
+
+    **Newest first**, because the thing an HR administrator does
+    immediately before reading this list is upload something, and the
+    document they just added is the one they are looking for. `id`
+    descending is the tie-break rather than decoration: `uploaded_at`
+    defaults to the database's own clock, and SQLite - which the test
+    suite runs on - gives `CURRENT_TIMESTAMP` only to the second, so two
+    uploads inside the same second would otherwise come back in whatever
+    order the planner felt like and the newest would not reliably be at
+    the top.
+
+    **Not filtered by uploader.** The knowledge base is one shared thing:
+    an HR administrator deleting a document their colleague uploaded is
+    the point of the page, not an accident, and a list that showed only
+    your own would hide half of what employees are being answered from.
+    """
+    # The token says who this is; the table says whether they still
+    # exist. See `upload_document` for why that is worth asking (TD-19).
+    reader = session.get(User, claims.user_id)
+    if reader is None:
+        logger.warning("token for user %s names an account that is gone", claims.user_id)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account no longer exists.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # One query, not one per document: an outer join so a document with no
+    # sections at all is still listed - that is the state the page most
+    # needs to be able to show (see `DocumentListItem`), and an inner join
+    # would silently drop exactly those rows.
+    rows = session.execute(
+        select(Document, func.count(Section.id))
+        .outerjoin(Section, Section.document_id == Document.id)
+        .group_by(Document.id)
+        .order_by(Document.uploaded_at.desc(), Document.id.desc())
+    ).all()
+
+    logger.info("listed %d document(s) for user %s", len(rows), reader.id)
+    return [
+        DocumentListItem(
+            id=document.id,
+            filename=document.filename,
+            content_type=document.content_type,
+            size_bytes=document.size_bytes,
+            uploaded_at=document.uploaded_at,
+            section_count=section_count,
+        )
+        for document, section_count in rows
+    ]
+
+
+@router.delete(
+    # `{id}`, because that is the path the Interface Contracts name and the
+    # path Auth Check's role table is keyed on. The route template is what
+    # it matches, so `{document_id}` here would be an endpoint with no
+    # access rule - which Auth Check refuses outright, fail-closed.
+    "/{id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove one document",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"description": "No token, or the account is gone."},
+        status.HTTP_403_FORBIDDEN: {"description": "Only an HR administrator may remove one."},
+        status.HTTP_404_NOT_FOUND: {"description": "No such document; it may already be gone."},
+    },
+)
+def delete_document(
+    session: Annotated[Session, Depends(get_session)],
+    claims: Annotated[TokenClaims, Depends(current_claims)],
+    document_id: Annotated[
+        int,
+        # `PathParam` because `pathlib.Path` holds the plain name in this
+        # module, and a filesystem path is the other thing this file is
+        # full of - the two being one word apart is how they get confused.
+        PathParam(alias="id", gt=0, description="The document to remove."),
+    ],
+) -> None:
+    """Remove a document from both stores, or change nothing.
+
+    The order is the whole of this function's design.
+
+    **The vectors go first.** If the row were deleted first and the Vector
+    Database were then unreachable, the vectors would be stranded for
+    good: nothing lists them, nothing can retry them, and retrieval goes
+    on ranking them into its top 5 - where each one costs a slot and is
+    then dropped for having no section row behind it (the Retrieval
+    Service logs exactly this). Done this way round, a Vector Database
+    that is down costs a refused request and a document that is still
+    listed, which an HR administrator can press Delete on again.
+
+    **It is still two stores and one of them has no transaction** (TD-28).
+    A failure between the two leaves a document whose vectors are gone and
+    whose row is not: listed, but no longer answering questions. That is
+    the better half of the two to be left holding, and pressing Delete
+    again finishes the job, because removing vectors that are already gone
+    is a no-op. It is not atomicity, and this docstring is not claiming it.
+
+    **404 for a document that is not there**, rather than a cheerful 204.
+    An HR administrator pressing Delete on a row somebody else removed a
+    minute ago has a stale list, and the page can only say so and reload
+    if the server tells it. A 204 would report a removal that this request
+    did not perform.
+    """
+    # The token says who this is; the table says whether they still
+    # exist. See `upload_document` for why that is worth asking (TD-19).
+    remover = session.get(User, claims.user_id)
+    if remover is None:
+        logger.warning("token for user %s names an account that is gone", claims.user_id)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account no longer exists.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    document = session.get(Document, document_id)
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"There is no document {document_id}. It may already have been removed - "
+                "reload the list to see what is there now."
+            ),
+        )
+
+    # Read now, while the row is still readable: it is gone by the time
+    # there is anything to log about it, and `stored_path` is the only
+    # record of where the original file is.
+    filename = document.filename
+    stored_path = Path(document.stored_path)
+    section_count = (
+        session.scalar(select(func.count(Section.id)).where(Section.document_id == document_id))
+        or 0
+    )
+
+    try:
+        forget_document(document_id)
+    except Exception:
+        logger.exception(
+            "could not remove the vectors for document %s; nothing was deleted", document_id
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The document could not be removed from the search index. Please try again.",
+        ) from None
+
+    try:
+        # The sections go with it: `Section.document_id` is `ON DELETE
+        # CASCADE` and the relationship is `passive_deletes`, so the
+        # database removes them. Retrieval must not be able to cite text
+        # an HR administrator has withdrawn.
+        session.delete(document)
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("could not remove the record for document %s", document_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The document could not be removed. Please try again.",
+        ) from None
+
+    # Last, and best effort: the row is what decides whether a document
+    # exists, so a file left behind is a tidiness problem rather than a
+    # failed request. `delete_stored_file` logs it and does not raise.
+    delete_stored_file(stored_path)
+
+    logger.info(
+        "user %s removed document %s (%s, %d sections)",
+        remover.id,
+        document_id,
+        filename,
+        section_count,
+    )
 
 
 def _refuse_a_duplicate(session: Session, stored: StoredFile) -> None:
