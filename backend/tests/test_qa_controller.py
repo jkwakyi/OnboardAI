@@ -322,6 +322,55 @@ def test_a_retrieval_failure_says_so_in_the_reason(db_session, monkeypatch, capl
     assert "Traceback" in caplog.text
 
 
+# --- what a warning in the log means (ON-78) ----------------------------
+
+CONTROLLER_LOGGER = "app.services.qa.controller"
+
+
+def controller_records(caplog) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == CONTROLLER_LOGGER]
+
+
+def test_the_fallbacks_this_component_decides_are_not_warnings(db_session, monkeypatch, caplog):
+    """Below the threshold, and nothing retrieved at all.
+
+    Both are this component doing the job the contracts give it, so both
+    belong at information level: a warning that fires in normal operation
+    is one nobody reads, and what that costs is the warnings that mean a
+    fault. The Gateway's own fallbacks are split the same way.
+    """
+    for retrieval in (_retrieval_returning(scores=[0.1]), _retrieval_returning(scores=[])):
+        caplog.clear()
+        monkeypatch.setattr(qa, "retrieve", retrieval)
+
+        with caplog.at_level(logging.INFO, logger=CONTROLLER_LOGGER):
+            answer = controller_for(RecordingLLM(), threshold=0.5).ask("holiday", db_session)
+
+        records = controller_records(caplog)
+
+        assert answer.fallback is True
+        assert [record.levelno for record in records] == [logging.INFO]
+        # Quieter, not silent: the reason is what ON-24's measurements count.
+        assert answer.reason in records[0].getMessage()
+
+
+def test_a_retrieval_failure_is_louder_than_a_fallback_this_component_chose(
+    db_session, monkeypatch, caplog
+):
+    """The one fallback here that is somebody's to fix, so the one that is
+    allowed to be loud."""
+
+    def explode(*_args, **_kwargs):
+        raise EmbeddingError("the Embedding API answered 429.")
+
+    monkeypatch.setattr(qa, "retrieve", explode)
+
+    with caplog.at_level(logging.INFO, logger=CONTROLLER_LOGGER):
+        controller_for(RecordingLLM(), threshold=0.5).ask("holiday", db_session)
+
+    assert any(record.levelno >= logging.WARNING for record in controller_records(caplog))
+
+
 def test_a_provider_error_is_the_gateways_verdict_carried_through(db_session, monkeypatch):
     """Not re-decided here. Two components judging one thing is one too many."""
     provider = RecordingLLM(fail=LLMError("the provider is down"))

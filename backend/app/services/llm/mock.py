@@ -15,42 +15,38 @@ three untested, so this one can be told to do any of them.
 
 Where this touches ON-45
 ------------------------
-Two things here are this ticket guessing at a decision that belongs to the
-Gateway, and both are in one place each so that guess is cheap to correct:
+Two things about the exchange with the Gateway are not this file's to
+decide, and each is in one place so that is cheap to correct:
 
 * `ANSWER_SHAPE` - the JSON an answer comes back as. The contracts fix the
   shape of the *endpoint's* response, not of the exchange between the
   Gateway and a provider, so ON-45 owns this and may change it.
-* `SECTION_MARKER` - how a retrieved section is labelled inside the prompt,
-  which is what lets this mock cite the sections it was actually given
-  rather than inventing titles. If ON-45 builds prompts a different way,
-  the mock simply finds no markers and cites nothing, which is still valid
-  output rather than a crash.
+* How a retrieved section is labelled inside the prompt, which is what lets
+  this mock cite the sections it was actually given rather than inventing
+  titles. This file used to carry its own regex for that format; it now
+  reads `gateway.SECTION_LABEL`, which the Gateway derives from the same
+  template it writes the labels with, so there is one spelling of the
+  format and not two (ON-78). Looked up on the module at the moment a
+  prompt is parsed rather than bound here at import, so the mock follows
+  the Gateway's current format instead of a snapshot of it - which is also
+  what makes the drift test in test_llm_gateway.py able to fail. If ON-45
+  builds prompts a different way, the mock simply finds no labels and
+  cites nothing, which is still valid output rather than a crash.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 
+from app.services.llm import gateway
 from app.services.llm.provider import LLMError, LLMProvider
 
 logger = logging.getLogger(__name__)
 
 # The JSON an answer comes back as. ON-45's to confirm - see the docstring.
 ANSWER_SHAPE = ("answer", "citations")
-
-# How a retrieved section is labelled in a prompt: "[section:42] 5.1 TITLE".
-# The id is what a citation has to carry, because it is the only thing that
-# identifies a section once the text has been through a model.
-#
-# The heading is whatever follows on the *same line*. Written as `\s*(.+)`
-# it swallowed the newline and captured the section's first line of body
-# text as its title, which is how a citation ends up titled with the middle
-# of a sentence.
-SECTION_MARKER = re.compile(r"\[section:(\d+)\][ \t]*([^\n]*)")
 
 # What the mock says when it was given nothing to work from. Deliberately
 # not a plausible HR answer: a fake answer that reads like a real one is
@@ -119,10 +115,16 @@ class MockLLM(LLMProvider):
         Citing what it was given rather than inventing a title is the
         difference between a mock the frontend can build a citation chip
         against and one that makes every answer look broken.
+
+        The reader comes off the gateway module here, not off a name bound
+        at import: this file holds no spelling of the label format of its
+        own, and reaching for it through the module is what keeps that
+        true under test (ON-78).
         """
         citations: list[dict[str, str | int]] = []
-        for match in SECTION_MARKER.finditer(prompt):
-            section_id, heading = match.group(1), (match.group(2) or "").strip()
+        for match in gateway.SECTION_LABEL.finditer(prompt):
+            section_id = match.group("section_id")
+            heading = (match.group("heading") or "").strip()
             citations.append(
                 {
                     "section_id": int(section_id),
@@ -147,4 +149,4 @@ class MockLLM(LLMProvider):
         return "mock"
 
 
-__all__ = ["ANSWER_SHAPE", "NO_CONTEXT_ANSWER", "SECTION_MARKER", "MockLLM"]
+__all__ = ["ANSWER_SHAPE", "NO_CONTEXT_ANSWER", "MockLLM"]

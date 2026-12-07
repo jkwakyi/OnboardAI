@@ -22,6 +22,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -32,6 +33,7 @@ from app.db.session import get_session
 from app.services.auth import TokenClaims
 from app.services.documents import (
     DocumentTooLarge,
+    StoredFile,
     UnreadableDocument,
     UnsupportedDocument,
     UnusableDocument,
@@ -40,7 +42,8 @@ from app.services.documents import (
     index_document,
     save_upload,
 )
-from app.services.embedding import embed_document_sections, forget_document
+from app.services.embedding import embed_document_sections, forget_document, get_provider
+from app.services.embedding.hosted import retrying_for_upload
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,7 @@ class DocumentResponse(BaseModel):
     summary="Upload a PDF or TXT document",
     responses={
         status.HTTP_400_BAD_REQUEST: {"description": "The file was empty or unnamed."},
+        status.HTTP_409_CONFLICT: {"description": "That document is already uploaded."},
         status.HTTP_413_CONTENT_TOO_LARGE: {"description": "The file is too large."},
         status.HTTP_415_UNSUPPORTED_MEDIA_TYPE: {"description": "Only PDF and TXT."},
         status.HTTP_422_UNPROCESSABLE_CONTENT: {
@@ -123,6 +127,8 @@ def upload_document(
     except UploadRefused as refused:
         code = REFUSAL_STATUS.get(type(refused), status.HTTP_400_BAD_REQUEST)
         raise HTTPException(status_code=code, detail=str(refused)) from refused
+
+    _refuse_a_duplicate(session, stored)
 
     document = Document(
         filename=stored.filename,
@@ -169,8 +175,22 @@ def upload_document(
     # Discarded on failure for the same reason as U3, and it is the same
     # reason twice: an HR administrator told the upload worked, holding a
     # document the assistant will never cite, has no way to find that out.
+    #
+    # The provider is chosen here, rather than left to default, only so
+    # that this one call site can ask for the retrying version (ON-74): a
+    # hiccup from the Embedding API part way through a long handbook then
+    # costs a short pause rather than the whole upload, for as long as it
+    # clears within the attempts the client allows a batch. An outage
+    # that outlasts them still discards the upload, below.
+    #
+    # Asked for here and nowhere else because the same client embeds an
+    # employee's question (step 2), and the LLM Gateway gives that flow
+    # 20 seconds in total - a retry there would only make an employee
+    # wait longer for the same HR fallback.
     try:
-        embedded = embed_document_sections(sections)
+        embedded = embed_document_sections(
+            sections, provider=retrying_for_upload(get_provider(settings))
+        )
     except Exception:
         _discard(session, document, stored.path)
         logger.exception("could not embed %s; the upload was discarded", stored.filename)
@@ -189,6 +209,57 @@ def upload_document(
         embedded,
     )
     return document
+
+
+def _refuse_a_duplicate(session: Session, stored: StoredFile) -> None:
+    """Refuse a document that is already uploaded (ON-74).
+
+    Stored twice, it is not two documents: it is one document whose
+    sections compete with their own copies for the top 5 the Retrieval
+    Service returns, so a second copy crowds other documents out of the
+    answer. The assistant gets *worse* the more carefully an HR
+    administrator uploads, which is the opposite of what the page tells
+    them, and nothing in the system would report it.
+
+    Same name and same size is the test. Checked here and after
+    `save_upload` rather than before it, because both halves of that test
+    are the server's own facts: `save_upload` settles the stored filename
+    (an uploader's `../../etc/passwd.pdf` becomes `passwd.pdf`) and
+    counts the bytes as it writes them, while the only size available
+    beforehand is the Content-Length header the client sets. The cost is
+    one file written and immediately removed, which is the cheaper
+    mistake: trusting the header would let the same document in twice by
+    declaring a different length.
+
+    409 rather than a new error shape: the Escalations API already
+    answers 409 with a `detail` sentence when an action conflicts with
+    what is already recorded, and this is the same kind of refusal.
+    """
+    duplicate = session.scalars(
+        select(Document)
+        .where(Document.filename == stored.filename)
+        .where(Document.size_bytes == stored.size_bytes)
+    ).first()
+    if duplicate is None:
+        return
+
+    # The row that is already there is the one that keeps its file. This
+    # upload's file is removed, or File Storage collects a copy that no
+    # row points at - the same disagreement the insert path guards.
+    delete_stored_file(stored.path)
+    logger.info(
+        "refused %s: already uploaded as document %s (%d bytes)",
+        stored.filename,
+        duplicate.id,
+        stored.size_bytes,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f'"{stored.filename}" has already been uploaded, so it was not stored again. '
+            "The copy that is already there has not been changed."
+        ),
+    )
 
 
 def _discard(session: Session, document: Document, path: Path) -> None:
