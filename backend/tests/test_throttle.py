@@ -191,6 +191,60 @@ def test_the_key_dropped_is_the_least_recently_failed(clock):
     limiter.check("recent")
 
 
+# --- a limit per key (ON-73) -------------------------------------------
+
+
+def test_a_key_can_be_held_to_a_looser_limit_than_the_limiter_s_own(limiter):
+    """One limiter holds counters that are not all worth the same.
+
+    The login counts a client guessing at one address, and separately
+    counts every client's failures against that address. The second cannot
+    use the first's limit: reaching it is how a stranger locks the
+    account's owner out, so it is a far looser ceiling on the same object.
+    """
+    fail(limiter, "an address", 3)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address")
+
+    limiter.check("an address", limit=30)
+
+
+def test_the_looser_limit_still_runs_out(limiter):
+    """A ceiling, not an exemption."""
+    fail(limiter, "an address", 30)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address", limit=30)
+
+
+def test_a_tighter_limit_for_one_key_is_honoured_too(limiter):
+    fail(limiter, "an address", 1)
+
+    limiter.check("an address")
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address", limit=1)
+
+
+def test_the_override_does_not_change_the_limiter(limiter):
+    """It is a question asked of one key, not a setting."""
+    fail(limiter, "an address", 3)
+
+    limiter.check("an address", limit=30)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("an address")
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_an_override_below_one_is_refused(limiter, limit):
+    """Nothing is allowed zero failures, and a limit of zero would refuse a
+    key nobody has ever failed on - which reads as a lockout with no cause."""
+    with pytest.raises(ValueError):
+        limiter.check("an address", limit=limit)
+
+
 # --- the obvious misconfigurations -------------------------------------
 
 

@@ -75,8 +75,20 @@ class AttemptLimiter:
         while times and times[0] <= cutoff:
             times.popleft()
 
-    def check(self, key: str) -> None:
-        """Raise TooManyAttempts if this key has used up its allowance."""
+    def check(self, key: str, *, limit: int | None = None) -> None:
+        """Raise TooManyAttempts if this key has used up its allowance.
+
+        `limit` asks the question of a different number for this one key,
+        leaving the limiter's own as the default. One limiter holds every
+        counter a route keeps, and they are not all worth the same number:
+        the login holds one client to a tight limit, while the ceiling on
+        an *address*, which every client in the world shares, has to be far
+        looser - at the tight limit, reaching it is how a stranger locks
+        the account's owner out.
+        """
+        allowed = self._limit if limit is None else limit
+        if allowed < 1:
+            raise ValueError(f"limit must be at least 1, not {allowed}")
         with self._lock:
             times = self._failures.get(key)
             if times is None:
@@ -86,7 +98,7 @@ class AttemptLimiter:
             if not times:
                 del self._failures[key]
                 return
-            if len(times) >= self._limit:
+            if len(times) >= allowed:
                 # Until the oldest failure leaves the window. Rounded up,
                 # because a Retry-After of 0 invites an immediate retry
                 # that is still refused.
