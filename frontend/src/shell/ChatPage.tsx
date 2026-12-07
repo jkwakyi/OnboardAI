@@ -1,10 +1,32 @@
 /**
- * The Chat Page (ON-48).
+ * The Chat Page (ON-48, ON-19, ON-22).
  *
  * An employee types a question, and gets back either an answer with the
  * sections it came from, or a message directing them to HR. Both roles
  * reach it — the contracts put the HR administrator on this page too,
  * and the rail gives them Chat as well.
+ *
+ * **Rating an answer must not disturb the turn (ON-19).** The thumbs are
+ * a `POST /api/chat/feedback` and nothing else: no reload, no re-ask,
+ * and the citations stay where they are. Only the thumb that the server
+ * says it recorded is drawn as pressed, so a refused vote cannot read as
+ * a saved one.
+ *
+ * **HR's reply arrives when the employee asks for it (ON-22, E4).** The
+ * contracts define nine endpoints and none of them pushes anything, so
+ * there is nothing for this page to listen to. It could poll; it does
+ * not, because a page that re-reads every escalation on a timer is a
+ * load nobody asked for and a decision nobody wrote down. Instead a
+ * question that has been sent to HR carries a "Check for a reply"
+ * button, the confirmation beside it says in words that a reply does not
+ * arrive on its own, and the reply is shown against the question it
+ * answers — which is what E4 means by "in the chat page".
+ *
+ * There is deliberately no read of the escalations on mount. The
+ * transcript lives in this page's state and nowhere else, so a freshly
+ * mounted page has no turns for a reply to belong to: every row fetched
+ * then would match nothing on screen, which is a request whose result
+ * cannot be shown.
  *
  * **A fallback is not a failure, and must not look like one.** The
  * contracts are explicit that a timeout, a provider error, invalid
@@ -50,6 +72,12 @@ import {
   type ChatAnswer,
   type Citation,
 } from '../api'
+// From the modules rather than the package, as InboxPage does for the
+// same reason: `../api/index.ts` re-exports what earlier tickets needed
+// and adding to that list means editing a file these tickets do not own.
+// Same objects either way.
+import { rateAnswer, type Rating } from '../api/chat'
+import { listEscalations } from '../api/escalations'
 import { Button, Card, CitationChip, EmptyState, FormField, StatusPill } from '../components'
 import { Inbox, MessageSquare, SearchX } from '../components/icons'
 import { useSession } from '../session/SessionContext'
@@ -72,6 +100,38 @@ export type Turn =
 export type Escalated =
   | { state: 'sending' }
   | { state: 'sent' }
+  | { state: 'failed'; message: string }
+
+/**
+ * How an answer has been rated, kept per chat log (ON-19).
+ *
+ * Keyed by the chat log's id for the reason `Escalated` is: the id is
+ * what the verdict is filed against on the server, so the key here and
+ * the key there are the same thing, and two answers in the transcript
+ * cannot share one state.
+ *
+ * `saved` carries the rating the *server* reported rather than the one
+ * that was sent. They are the same thing today; keeping the server's is
+ * what stops the pressed thumb being a guess.
+ */
+export type Rated =
+  | { state: 'saving'; rating: Rating }
+  | { state: 'saved'; rating: Rating }
+  | { state: 'failed'; rating: Rating; message: string }
+
+/**
+ * What came back the last time this question was checked for a reply
+ * (ON-22, E4).
+ *
+ * `none` means the check succeeded and there was no reply yet, which is
+ * a different thing from never having looked — so a question that has
+ * not been checked has no entry at all, and the page says nothing about
+ * it rather than saying there is no reply.
+ */
+export type HrReply =
+  | { state: 'checking' }
+  | { state: 'none' }
+  | { state: 'replied'; text: string }
   | { state: 'failed'; message: string }
 
 export const EMPTY_TITLE = 'Ask about anything in the HR documents'
@@ -111,18 +171,44 @@ export const SEND_TO_HR_LABEL = 'Send to HR'
 export const SENT_TO_HR_LABEL = 'Sent to HR'
 
 /**
- * What the confirmation may claim, which is less than it used to (ON-76).
+ * What the confirmation may claim (ON-76, extended by ON-22).
  *
- * It said "HR has your question and will reply to you here". Nothing
- * replies, and nothing arrives here: HR reading an escalation is ON-21
- * and an employee seeing a reply is ON-22, and neither is built. An
- * employee who believed it waited on this page for something that cannot
- * come — and stopped chasing the answer anywhere it could.
+ * It once said "HR has your question and will reply to you here".
+ * Nothing replied and nothing arrived: ON-21 and ON-22 were both
+ * unbuilt, so an employee who believed it waited on this page for
+ * something that could not come. ON-76 cut it back to what had happened
+ * and promised nothing.
  *
- * So it says what did happen and promises nothing. When ON-22 gives a
- * reply somewhere to appear, this sentence can say so.
+ * Both halves exist now, so the sentence may say where a reply appears —
+ * and it says the rest of the truth with it. Nothing pushes a reply to
+ * this page and nothing polls for one, so a reply becomes visible when
+ * the employee presses the button this sentence names. It must not be
+ * softened into implying the reply turns up by itself: that is the
+ * promise ON-76 removed, in a new costume.
  */
-export const SENT_TO_HR_DETAIL = 'It is saved for HR to review.'
+export const SENT_TO_HR_DETAIL =
+  'It is saved for HR to review. A reply does not arrive on its own — press ' +
+  'Check for a reply to see it on this question.'
+
+/** The thumbs, and the question above them (ON-19). */
+export const RATING_LABEL = 'Was this answer helpful?'
+export const RATE_UP_LABEL = 'Helpful'
+export const RATE_DOWN_LABEL = 'Not helpful'
+
+/**
+ * What the thumbs are for, said where somebody can read it.
+ *
+ * "Logged for manual review, not used for automatic retraining" is the
+ * contracts' rule, and it is also the honest answer to "what happens if
+ * I press this?". An employee pressing thumbs-down on a wrong answer is
+ * entitled to know that nothing retrains and that a person reads it.
+ */
+export const RATING_HELPER = 'Ratings are read by HR. They do not change the assistant.'
+
+/** The button that looks for HR's reply, and what it finds (ON-22, E4). */
+export const CHECK_FOR_REPLY_LABEL = 'Check for a reply'
+export const HR_REPLY_LABEL = 'HR reply'
+export const NO_REPLY_YET = 'HR has not replied yet.'
 
 /**
  * What a question is labelled as while it is in flight.
@@ -199,6 +285,8 @@ export default function ChatPage() {
   const [turns, setTurns] = useState<Turn[]>([])
   const [draft, setDraft] = useState('')
   const [escalated, setEscalated] = useState<Record<number, Escalated>>({})
+  const [rated, setRated] = useState<Record<number, Rated>>({})
+  const [replies, setReplies] = useState<Record<number, HrReply>>({})
   const nextId = useRef(0)
   const latest = useRef<HTMLDivElement | null>(null)
 
@@ -274,6 +362,67 @@ export default function ChatPage() {
     [api],
   )
 
+  const rate = useCallback(
+    async (chatLogId: number, rating: Rating): Promise<void> => {
+      setRated((current) => ({ ...current, [chatLogId]: { state: 'saving', rating } }))
+      try {
+        const saved = await rateAnswer(api, chatLogId, rating)
+        // The server's own answer. A thumb drawn as pressed is a claim
+        // that the verdict was recorded, so the claim is made from what
+        // came back rather than from what was sent.
+        setRated((current) => ({
+          ...current,
+          [chatLogId]: { state: 'saved', rating: saved.rating },
+        }))
+      } catch (failure) {
+        // As with the other handlers here: any failure, not only the two
+        // the API client promises, and nothing is rethrown (ON-75). The
+        // thumb stays unpressed, because it was not recorded.
+        reportUnexpected(failure)
+        setRated((current) => ({
+          ...current,
+          [chatLogId]: { state: 'failed', rating, message: messageFor(failure) },
+        }))
+      }
+    },
+    [api],
+  )
+
+  const checkForReply = useCallback(
+    async (chatLogId: number): Promise<void> => {
+      setReplies((current) => ({ ...current, [chatLogId]: { state: 'checking' } }))
+      try {
+        // Every escalation this token's holder may read, which for an
+        // employee is their own and only their own — the server decides
+        // that from the `users` table, so there is nothing to ask for
+        // and nothing for this page to filter by person.
+        const mine = await listEscalations(api)
+        // The reply belongs against the question it answers: an
+        // escalation carries the chat log it was opened on, which is the
+        // fallback turn on screen. `at(-1)` rather than `find`, because
+        // a question sent to HR twice has two rows: the one shown is the
+        // last the server listed, in the order the server listed them.
+        const text =
+          mine.filter((row) => row.chat_log_id === chatLogId && row.hr_reply !== null).at(-1)
+            ?.hr_reply ?? null
+        setReplies((current) => ({
+          ...current,
+          [chatLogId]: text === null ? { state: 'none' } : { state: 'replied', text },
+        }))
+      } catch (failure) {
+        // A failure here must not break the chat: asking questions has
+        // to keep working, so this is one turn's check that failed and
+        // can be pressed again.
+        reportUnexpected(failure)
+        setReplies((current) => ({
+          ...current,
+          [chatLogId]: { state: 'failed', message: messageFor(failure) },
+        }))
+      }
+    },
+    [api],
+  )
+
   const retry = useCallback(
     (turn: Turn) => {
       setTurns((current) =>
@@ -307,8 +456,12 @@ export default function ChatPage() {
                 <div ref={index === turns.length - 1 ? latest : null}>
                   <TurnView
                     escalated={escalated}
+                    onCheckForReply={checkForReply}
                     onEscalate={escalate}
+                    onRate={rate}
                     onRetry={() => retry(turn)}
+                    rated={rated}
+                    replies={replies}
                     turn={turn}
                   />
                 </div>
@@ -354,13 +507,21 @@ export default function ChatPage() {
 
 function TurnView({
   escalated,
+  onCheckForReply,
   onEscalate,
+  onRate,
   onRetry,
+  rated,
+  replies,
   turn,
 }: {
   escalated: Record<number, Escalated>
+  onCheckForReply: (chatLogId: number) => void
   onEscalate: (chatLogId: number) => void
+  onRate: (chatLogId: number, rating: Rating) => void
   onRetry: () => void
+  rated: Record<number, Rated>
+  replies: Record<number, HrReply>
   turn: Turn
 }) {
   return (
@@ -380,7 +541,11 @@ function TurnView({
         <AnswerView
           answer={turn.answer}
           escalated={escalated[turn.answer.id]}
+          onCheckForReply={() => onCheckForReply(turn.answer.id)}
           onEscalate={() => onEscalate(turn.answer.id)}
+          onRate={(rating) => onRate(turn.answer.id, rating)}
+          rated={rated[turn.answer.id]}
+          reply={replies[turn.answer.id]}
         />
       )}
 
@@ -406,11 +571,19 @@ function TurnView({
 function AnswerView({
   answer,
   escalated,
+  onCheckForReply,
   onEscalate,
+  onRate,
+  rated,
+  reply,
 }: {
   answer: ChatAnswer
   escalated?: Escalated
+  onCheckForReply: () => void
   onEscalate: () => void
+  onRate: (rating: Rating) => void
+  rated?: Rated
+  reply?: HrReply
 }) {
   if (answer.fallback) {
     return (
@@ -425,7 +598,16 @@ function AnswerView({
           </StatusPill>
         </p>
         <p className="chat__text">{answer.answer}</p>
-        <SendToHr escalated={escalated} onEscalate={onEscalate} />
+        <SendToHr
+          escalated={escalated}
+          onCheckForReply={onCheckForReply}
+          onEscalate={onEscalate}
+          reply={reply}
+        />
+        {/* On a fallback too. Whether declining to answer was the right
+            call is exactly what manual review wants to know, and the
+            backend saves a fallback as a chat log like any other. */}
+        <Rate answerId={answer.id} onRate={onRate} rated={rated} />
       </div>
     )
   }
@@ -455,6 +637,133 @@ function AnswerView({
           </ul>
         </div>
       )}
+      <Rate answerId={answer.id} onRate={onRate} rated={rated} />
+    </div>
+  )
+}
+
+/**
+ * Thumbs up and thumbs down on one answer (ON-19).
+ *
+ * Two real buttons, so they are reachable and operable from the keyboard
+ * without this page arranging anything — and `aria-pressed`, which is
+ * what makes them a pair of toggles rather than two actions that look
+ * alike. The pressed one also changes variant, because an employee has
+ * to be able to *see* which way they voted and a screen-reader-only
+ * state is not seeing it.
+ *
+ * **Pressed means recorded.** Nothing is drawn as pressed until the
+ * server has said it saved the verdict; a refused rating leaves both
+ * thumbs as they were and says why. The alternative — pressing it
+ * immediately and correcting later — tells an employee their complaint
+ * about a wrong answer reached HR when it did not.
+ *
+ * Changing your mind is allowed and is one request: the server keeps one
+ * verdict per person per answer and a second rating replaces the first,
+ * so neither thumb is ever disabled for having been pressed.
+ */
+function Rate({
+  answerId,
+  onRate,
+  rated,
+}: {
+  answerId: number
+  onRate: (rating: Rating) => void
+  rated?: Rated
+}) {
+  const chosen = rated?.state === 'saved' ? rated.rating : undefined
+  // The one in flight, if any. Both are held while a vote is being saved
+  // so a second press cannot start a race whose loser decides what the
+  // page shows.
+  const inFlight = rated?.state === 'saving' ? rated.rating : undefined
+  const labelId = `rating-${String(answerId)}`
+
+  return (
+    <div className="chat__citations">
+      <p className="chat__citations-label" id={labelId}>
+        {RATING_LABEL}
+      </p>
+      {/* A group rather than a list: the two are one control with two
+          positions, and the label above is the question they answer. */}
+      <div aria-labelledby={labelId} className="chat__citation-list" role="group">
+        {([
+          ['up', RATE_UP_LABEL],
+          ['down', RATE_DOWN_LABEL],
+        ] as const).map(([rating, label]) => (
+          <Button
+            aria-pressed={chosen === rating}
+            disabled={inFlight !== undefined && inFlight !== rating}
+            key={rating}
+            loading={inFlight === rating}
+            onClick={() => onRate(rating)}
+            size="sm"
+            variant={chosen === rating ? 'primary' : 'secondary'}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
+      <p className="chat__detail">{RATING_HELPER}</p>
+      {rated?.state === 'failed' && (
+        /* role="alert" so it is announced: the thumb stayed unpressed,
+           which on its own is a change somebody has to go and look for. */
+        <p className="chat__detail" role="alert">
+          {rated.message}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/**
+ * HR's reply to this question, once the employee looks for it (ON-22, E4).
+ *
+ * Read from `GET /api/escalations`, which serves an employee their own
+ * escalations and nobody else's. Only drawn for a question that has been
+ * sent to HR, because that is the only kind that can have a reply.
+ *
+ * The button is replaced by the reply rather than being left beside it,
+ * for the reason "Send to HR" is replaced by its confirmation: once
+ * there is an answer, offering to look for one again is offering
+ * something that is already done.
+ */
+function HrReplyView({ onCheckForReply, reply }: { onCheckForReply: () => void; reply?: HrReply }) {
+  if (reply?.state === 'replied') {
+    return (
+      /* aria-live, because the reply appears where the button was: the
+         control that had focus is gone, and a silent replacement is one
+         nobody is told about. The transcript above is a polite live
+         region too, so this is not the only thing that would say
+         something - it is the closest region to the reply, which is the
+         one a screen reader uses, and it keeps the announcement to the
+         reply instead of to whatever else the feed changed. */
+      <div aria-live="polite" className="chat__citations">
+        <p className="chat__citations-label">{HR_REPLY_LABEL}</p>
+        <p className="chat__text">{reply.text}</p>
+      </div>
+    )
+  }
+
+  return (
+    <div className="chat__escalate">
+      <Button
+        loading={reply?.state === 'checking'}
+        onClick={onCheckForReply}
+        size="sm"
+        variant="secondary"
+      >
+        {CHECK_FOR_REPLY_LABEL}
+      </Button>
+      {reply?.state === 'none' && (
+        <p aria-live="polite" className="chat__detail">
+          {NO_REPLY_YET}
+        </p>
+      )}
+      {reply?.state === 'failed' && (
+        <p className="chat__detail" role="alert">
+          {reply.message}
+        </p>
+      )}
     </div>
   )
 }
@@ -471,18 +780,33 @@ function AnswerView({
  * button says "you cannot do this"; what is true is "this is done", and
  * the two look identical while meaning opposite things.
  */
-function SendToHr({ escalated, onEscalate }: { escalated?: Escalated; onEscalate: () => void }) {
+function SendToHr({
+  escalated,
+  onCheckForReply,
+  onEscalate,
+  reply,
+}: {
+  escalated?: Escalated
+  onCheckForReply: () => void
+  onEscalate: () => void
+  reply?: HrReply
+}) {
   if (escalated?.state === 'sent') {
     return (
-      <p className="chat__sent">
-        {/* aria-live, because the change happens without the person
-            doing anything further and a silent one is a person pressing
-            the button again. */}
-        <span aria-live="polite" className="chat__sent-inner">
-          <Inbox aria-hidden="true" className="chat__pill-icon" />
-          <strong>{SENT_TO_HR_LABEL}.</strong> {SENT_TO_HR_DETAIL}
-        </span>
-      </p>
+      <>
+        <p className="chat__sent">
+          {/* aria-live, because the change happens without the person
+              doing anything further and a silent one is a person pressing
+              the button again. */}
+          <span aria-live="polite" className="chat__sent-inner">
+            <Inbox aria-hidden="true" className="chat__pill-icon" />
+            <strong>{SENT_TO_HR_LABEL}.</strong> {SENT_TO_HR_DETAIL}
+          </span>
+        </p>
+        {/* Only once the question is with HR. Before that there is no
+            escalation, so there is nothing a reply could be against. */}
+        <HrReplyView onCheckForReply={onCheckForReply} reply={reply} />
+      </>
     )
   }
 
