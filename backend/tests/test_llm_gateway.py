@@ -75,6 +75,23 @@ def test_the_timeout_is_the_twenty_seconds_the_contracts_fix():
     assert LLMGateway(MockLLM()).timeout_seconds == 20.0
 
 
+def test_the_fallback_directs_the_employee_to_hr():
+    """The contracts call for "a message directing the employee to HR"."""
+    assert "HR" in HR_FALLBACK_MESSAGE
+
+
+def test_the_fallback_promises_no_reply_and_no_place_one_arrives():
+    """ON-76. The Chat Page prints this directly above the Send to HR
+    button, so a promise here is the first thing an employee reads on the
+    turn where escalation happens - and nothing can keep it until an HR
+    administrator can read an escalation (ON-21) and the employee can see
+    the answer in the chat page (ON-22). "will reply to you here" is the
+    exact wording that shipped, so it is named rather than described."""
+    assert "reply" not in HR_FALLBACK_MESSAGE.lower()
+    assert "here" not in HR_FALLBACK_MESSAGE.lower()
+    assert "will reply to you here" not in HR_FALLBACK_MESSAGE.lower()
+
+
 # --- the prompt carries the retrieved text and nothing else -----------
 
 
