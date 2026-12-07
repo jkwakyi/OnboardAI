@@ -75,8 +75,22 @@ class AttemptLimiter:
         while times and times[0] <= cutoff:
             times.popleft()
 
-    def check(self, key: str) -> None:
-        """Raise TooManyAttempts if this key has used up its allowance."""
+    def check(self, key: str, *, limit: int | None = None) -> None:
+        """Raise TooManyAttempts if this key has used up its allowance.
+
+        `limit` asks the question of a different number for this one key,
+        leaving the limiter's own as the default. One limiter holds every
+        counter a route keeps, and they are not all worth the same number:
+        the login holds one client guessing at one address to a tight
+        limit, while the counters that aggregate over every client at an
+        address, or over every address one client tries, are far looser
+        ceilings - spending an aggregate allowance refuses people who did
+        nothing, so at the tight limit reaching one is how a stranger locks
+        the account's owner out.
+        """
+        allowed = self._limit if limit is None else limit
+        if allowed < 1:
+            raise ValueError(f"limit must be at least 1, not {allowed}")
         with self._lock:
             times = self._failures.get(key)
             if times is None:
@@ -86,7 +100,7 @@ class AttemptLimiter:
             if not times:
                 del self._failures[key]
                 return
-            if len(times) >= self._limit:
+            if len(times) >= allowed:
                 # Until the oldest failure leaves the window. Rounded up,
                 # because a Retry-After of 0 invites an immediate retry
                 # that is still refused.
@@ -107,7 +121,14 @@ class AttemptLimiter:
                 self._failures.popitem(last=False)
 
     def clear(self, key: str) -> None:
-        """Forget this key's failures. Called when it succeeds."""
+        """Forget this key's failures, and only this key's.
+
+        Which keys a success clears is the caller's decision, and not an
+        obvious one: a counter that aggregates over many keys can be reset
+        by a success that proves nothing about most of them, and whoever
+        wants that counter high is the one choosing when to succeed. The
+        login's reasoning is in `app.api.auth`.
+        """
         with self._lock:
             self._failures.pop(key, None)
 
