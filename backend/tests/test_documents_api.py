@@ -25,6 +25,7 @@ from app.db.session import get_session
 from app.main import create_app
 from app.services.auth import ensure_account, issue_token
 from app.services.embedding.hosted import RETRY_PAUSES_SECONDS, HostedEmbeddingClient
+from app.services.retrieval import TOP_K, retrieve
 
 DOCUMENTS = "/api/documents"
 
@@ -635,3 +636,444 @@ def test_an_embedding_failure_that_outlasts_the_retries_still_discards_the_uploa
     assert db_session.scalars(select(Document)).all() == []
     assert list(storage.glob("*")) == []
     assert collection.rows == {}
+
+
+# --- GET /api/documents and DELETE /api/documents/{id} (ON-16) ----------
+#
+# The two endpoints the contracts define and nothing had written: an HR
+# administrator could add to the knowledge base and never see what was in
+# it or take anything out of it.
+#
+# The role rule itself belongs to Auth Check and is tested in
+# `test_auth_check.py`. What is checked here is that these endpoints sit
+# behind it, that the list says what the page needs, and that a deleted
+# document is gone from *both* stores - which is the one that matters,
+# because the Vector Database is the half retrieval searches.
+
+
+OTHER_TXT_BYTES = (HANDBOOK / "txt" / "01-welcome-and-company-overview.txt").read_bytes()
+
+# Words out of the benefits chapter's own first sections. The mock
+# embedder is lexical (TD-27), so a question made of a document's own
+# vocabulary really does rank that document's sections first - which is
+# what makes the retrieval assertion below mean anything at all.
+BENEFITS_QUESTION = (
+    "open enrolment period medical and dental cover premium high deductible "
+    "health savings account eligibility"
+)
+
+
+def listing(api, accounts, role="hr_administrator"):
+    return api.get(DOCUMENTS, headers=headers_for(accounts, role))
+
+
+def remove(api, accounts, document_id, role="hr_administrator"):
+    return api.delete(f"{DOCUMENTS}/{document_id}", headers=headers_for(accounts, role))
+
+
+def two_documents(api, accounts):
+    """One document to delete, and one that must survive it."""
+    doomed = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain")
+    kept = upload(api, accounts, OTHER_TXT_BYTES, name="welcome.txt", kind="text/plain")
+    assert (doomed.status_code, kept.status_code) == (201, 201)
+    return doomed.json(), kept.json()
+
+
+# --- the list ----------------------------------------------------------
+
+
+def test_the_list_is_empty_before_anything_is_uploaded(api, accounts):
+    response = listing(api, accounts)
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_the_list_shows_an_uploaded_document(api, accounts):
+    saved = upload(api, accounts, PDF_BYTES, name="benefits.pdf").json()
+
+    listed = listing(api, accounts).json()
+
+    assert [row["id"] for row in listed] == [saved["id"]]
+    assert listed[0]["filename"] == "benefits.pdf"
+    assert listed[0]["content_type"] == "pdf"
+    assert listed[0]["size_bytes"] == len(PDF_BYTES)
+
+
+def test_the_list_says_how_many_sections_each_document_has(api, accounts, db_session):
+    """The one status the page can honestly draw: findable, or not.
+
+    Compared against the rows rather than against a number written here,
+    because how the text is split is ON-40's business and a fixed count
+    would fail the day it improves.
+    """
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+    sections = db_session.scalars(select(Section).where(Section.document_id == saved["id"])).all()
+
+    listed = listing(api, accounts).json()
+
+    assert len(sections) > 1
+    assert listed[0]["section_count"] == len(sections)
+
+
+def test_a_document_with_no_sections_is_still_listed(api, accounts, db_session, storage):
+    """The drifted state TD-28 describes, and the reason the list is built
+    on an outer join.
+
+    An upload cannot produce this - POST discards a document whose text
+    could not be split - so the row is written directly, which is also
+    the only way a half-written upload would ever have left one. An inner
+    join would drop exactly this row, and the page would then show a
+    knowledge base that looks complete while an approved document answers
+    nothing.
+    """
+    orphan = Document(
+        filename="never-split.pdf",
+        content_type="pdf",
+        stored_path=str(storage / "never-split.pdf"),
+        size_bytes=len(PDF_BYTES),
+        uploaded_by_id=accounts["hr_administrator"].id,
+    )
+    db_session.add(orphan)
+    db_session.commit()
+
+    listed = listing(api, accounts).json()
+
+    assert [row["id"] for row in listed] == [orphan.id]
+    assert listed[0]["section_count"] == 0
+
+
+def test_the_newest_document_is_first(api, accounts):
+    """What an HR administrator does immediately before reading this list
+    is upload something, so what they just added is at the top.
+
+    Both uploads land in the same second, which is all the resolution
+    SQLite's `CURRENT_TIMESTAMP` has, so this is also the test for the
+    `id` tie-break: with only `uploaded_at` to go on these two rows sort
+    by nothing at all.
+    """
+    first, second = two_documents(api, accounts)
+
+    listed = listing(api, accounts).json()
+
+    assert [row["id"] for row in listed] == [second["id"], first["id"]]
+
+
+def test_the_list_does_not_say_where_the_files_are_on_disk(api, accounts):
+    """A path in a response is a path somebody will eventually request."""
+    upload(api, accounts, PDF_BYTES)
+
+    assert set(listing(api, accounts).json()[0]) == {
+        "id",
+        "filename",
+        "content_type",
+        "size_bytes",
+        "uploaded_at",
+        "section_count",
+    }
+
+
+def test_the_list_includes_documents_somebody_else_uploaded(api, accounts, db_session):
+    """The knowledge base is one shared thing. A list filtered by uploader
+    would hide half of what employees are being answered from."""
+    saved = upload(api, accounts, PDF_BYTES).json()
+    email = "other-hr@onboardai.example"
+    ensure_account(
+        db_session,
+        email=email,
+        full_name="Rae Nakamura",
+        role="hr_administrator",
+        password="a development password",
+    )
+    db_session.commit()
+    colleague = db_session.scalars(select(User).where(User.email == email)).one()
+    token = issue_token(
+        colleague.id,
+        email=colleague.email,
+        full_name=colleague.full_name,
+        role=colleague.role,
+    )
+
+    listed = api.get(DOCUMENTS, headers={"Authorization": f"{BEARER} {token}"}).json()
+
+    assert [row["id"] for row in listed] == [saved["id"]]
+
+
+def test_an_employee_cannot_list_the_documents(api, accounts):
+    upload(api, accounts, PDF_BYTES)
+
+    assert listing(api, accounts, role="employee").status_code == 403
+
+
+def test_listing_with_no_token_is_refused(api):
+    assert api.get(DOCUMENTS).status_code == 401
+
+
+def test_listing_on_a_token_naming_an_account_that_is_gone_is_refused(api, accounts):
+    token = issue_token(
+        9999, email="ghost@onboardai.example", full_name="Ghost", role="hr_administrator"
+    )
+
+    response = api.get(DOCUMENTS, headers={"Authorization": f"{BEARER} {token}"})
+
+    assert response.status_code == 401
+
+
+# --- deleting ----------------------------------------------------------
+
+
+def test_deleting_a_document_removes_its_row(api, accounts, db_session):
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    response = remove(api, accounts, saved["id"])
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert db_session.scalars(select(Document)).all() == []
+
+
+def test_a_deleted_document_is_no_longer_listed(api, accounts):
+    first, second = two_documents(api, accounts)
+
+    remove(api, accounts, first["id"])
+
+    assert [row["id"] for row in listing(api, accounts).json()] == [second["id"]]
+
+
+def test_deleting_a_document_removes_its_sections(api, accounts, db_session):
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+    assert db_session.scalars(select(Section)).all() != []
+
+    remove(api, accounts, saved["id"])
+
+    assert db_session.scalars(select(Section)).all() == []
+
+
+def test_deleting_a_document_removes_its_vectors(api, accounts, collection):
+    """The half retrieval actually searches.
+
+    A row deleted on its own leaves the withdrawn document still being
+    found - and then, with no section row to read the text from, cited as
+    nothing at all.
+    """
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+    assert collection.count() > 1
+
+    remove(api, accounts, saved["id"])
+
+    assert collection.count() == 0
+
+
+def test_deleting_a_document_removes_its_stored_file(api, accounts, storage):
+    saved = upload(api, accounts, PDF_BYTES).json()
+    assert len(list(storage.glob("*"))) == 1
+
+    remove(api, accounts, saved["id"])
+
+    assert list(storage.glob("*")) == []
+
+
+def test_a_deleted_documents_sections_are_no_longer_retrieved(
+    api, accounts, db_session, collection
+):
+    """The acceptance criterion, asked of the component that honours it.
+
+    Asserted on the whole top five rather than on "nothing came back from
+    the deleted document", because the Retrieval Service already drops a
+    ranked id that has no section row behind it - so a document whose
+    vectors were left behind would be invisible here *and* would still be
+    occupying slots in the top five, crowding out the documents that are
+    still approved. A full five, all from the surviving document, is what
+    tells those two apart.
+    """
+    doomed, kept = two_documents(api, accounts)
+
+    before = retrieve(BENEFITS_QUESTION, db_session, collection=collection)
+    assert [row.document_id for row in before].count(doomed["id"]) >= 1
+
+    assert remove(api, accounts, doomed["id"]).status_code == 204
+
+    after = retrieve(BENEFITS_QUESTION, db_session, collection=collection)
+    assert len(after) == TOP_K
+    assert {row.document_id for row in after} == {kept["id"]}
+
+
+def test_deleting_one_document_leaves_the_other_alone(api, accounts, db_session, collection):
+    doomed, kept = two_documents(api, accounts)
+
+    def kept_sections() -> set[int]:
+        return {
+            section.id
+            for section in db_session.scalars(
+                select(Section).where(Section.document_id == kept["id"])
+            ).all()
+        }
+
+    was = kept_sections()
+    assert was
+
+    remove(api, accounts, doomed["id"])
+
+    assert db_session.get(Document, kept["id"]) is not None
+    assert kept_sections() == was
+    assert set(collection.rows) == {str(section_id) for section_id in was}
+
+
+def test_deleting_a_document_that_is_not_there_is_a_404(api, accounts):
+    """A cheerful 204 would report a removal this request did not perform,
+    and the page could not then tell an HR administrator their list is
+    stale."""
+    response = remove(api, accounts, 4242)
+
+    assert response.status_code == 404
+    assert "reload the list" in response.json()["detail"]
+
+
+def test_deleting_the_same_document_twice_is_a_404_the_second_time(api, accounts):
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    assert remove(api, accounts, saved["id"]).status_code == 204
+    assert remove(api, accounts, saved["id"]).status_code == 404
+
+
+def test_an_id_that_is_not_a_number_is_a_422(api, accounts):
+    response = api.delete(
+        f"{DOCUMENTS}/not-a-number", headers=headers_for(accounts, "hr_administrator")
+    )
+
+    assert response.status_code == 422
+
+
+def test_an_employee_cannot_delete_a_document(api, accounts, db_session, collection):
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+    vectors = dict(collection.rows)
+
+    response = remove(api, accounts, saved["id"], role="employee")
+
+    assert response.status_code == 403
+    assert db_session.get(Document, saved["id"]) is not None
+    assert collection.rows == vectors
+
+
+def test_deleting_with_no_token_is_refused(api, accounts, db_session):
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    assert api.delete(f"{DOCUMENTS}/{saved['id']}").status_code == 401
+    assert db_session.get(Document, saved["id"]) is not None
+
+
+def test_deleting_on_a_token_naming_an_account_that_is_gone_is_refused(api, accounts, db_session):
+    saved = upload(api, accounts, PDF_BYTES).json()
+    token = issue_token(
+        9999, email="ghost@onboardai.example", full_name="Ghost", role="hr_administrator"
+    )
+
+    response = api.delete(
+        f"{DOCUMENTS}/{saved['id']}", headers={"Authorization": f"{BEARER} {token}"}
+    )
+
+    assert response.status_code == 401
+    assert db_session.get(Document, saved["id"]) is not None
+
+
+# --- when one of the two stores will not play --------------------------
+
+
+class Unreachable:
+    """A Vector Database that refuses to delete anything.
+
+    Swapped in for the collection *after* the upload has used the working
+    one, and swapped in at the point `store.forget_document` looks the
+    collection up - so the real `forget_document` runs and really fails,
+    rather than the endpoint's own call being replaced by a stub.
+    """
+
+    def delete(self, where=None, ids=None):
+        raise RuntimeError("the Vector Database is unreachable")
+
+
+def test_a_vector_database_that_is_down_deletes_nothing(
+    api, accounts, db_session, storage, collection, monkeypatch
+):
+    """The vectors go first, so a Vector Database that is unreachable
+    costs a refused request and a document that is still there to press
+    Delete on again - rather than vectors stranded with nothing left to
+    list them, retry them, or explain why retrieval keeps ranking a
+    document nobody can find."""
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+    monkeypatch.setattr("app.services.embedding.store.get_collection", lambda: Unreachable())
+
+    response = remove(api, accounts, saved["id"])
+
+    assert response.status_code == 500
+    assert db_session.get(Document, saved["id"]) is not None
+    assert db_session.scalars(select(Section)).all() != []
+    assert collection.count() > 1
+    assert len(list(storage.glob("*"))) == 1
+
+
+def test_a_vector_database_failure_does_not_leak_what_went_wrong_inside(
+    api, accounts, collection, monkeypatch
+):
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    class Chatty:
+        def delete(self, where=None, ids=None):
+            raise RuntimeError("psycopg: FATAL password authentication failed")
+
+    monkeypatch.setattr("app.services.embedding.store.get_collection", lambda: Chatty())
+
+    response = remove(api, accounts, saved["id"])
+
+    assert response.status_code == 500
+    assert "password" not in response.text
+
+
+def test_a_row_that_will_not_delete_is_reported_rather_than_half_done(
+    api, accounts, db_session, storage, collection, monkeypatch
+):
+    """The honest half of TD-28: two stores and no transaction between them.
+
+    A failure here leaves the vectors gone and the row still listed, which
+    is the better half to be left holding - pressing Delete again finishes
+    the job, because removing vectors that are already gone is a no-op.
+    What must not happen is a 204 over the top of it.
+    """
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    def refuse():
+        raise OperationalError("DELETE", {}, Exception("no room at the inn"))
+
+    monkeypatch.setattr(db_session, "commit", refuse)
+
+    response = remove(api, accounts, saved["id"])
+
+    assert response.status_code == 500
+    assert "could not be removed" in response.json()["detail"]
+    # Still listed, and its original file untouched, so it can be tried
+    # again. The vectors are gone, which is what the docstring on
+    # `delete_document` says this window costs.
+    assert db_session.get(Document, saved["id"]) is not None
+    assert len(list(storage.glob("*"))) == 1
+    assert collection.count() == 0
+
+
+def test_a_file_that_cannot_be_removed_does_not_fail_the_request(
+    api, accounts, db_session, storage, monkeypatch
+):
+    """The row is what decides whether a document exists, so a file left
+    behind in File Storage is a tidiness problem rather than a failure to
+    report to an HR administrator - whose document has, in every sense
+    that the assistant can see, been removed."""
+    saved = upload(api, accounts, PDF_BYTES).json()
+
+    def refuse(_self, missing_ok=False):
+        raise OSError("the file is open in another program")
+
+    monkeypatch.setattr("pathlib.Path.unlink", refuse)
+
+    response = remove(api, accounts, saved["id"])
+
+    assert response.status_code == 204
+    assert db_session.get(Document, saved["id"]) is None
+    assert len(list(storage.glob("*"))) == 1

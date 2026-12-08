@@ -1,12 +1,13 @@
 /**
- * The Admin Upload Page (ON-42).
+ * The Admin Upload Page (ON-42, extended in ON-16).
  *
- * An HR administrator chooses a PDF or TXT file, uploads it, and sees what
- * happened to it. HR only, which `RequireRole` enforces here and Auth
- * Check (ON-14) enforces again on the request — the page's own guard is a
- * courtesy to the person, not the control.
+ * An HR administrator chooses a PDF or TXT file, uploads it, sees what
+ * happened to it, and reads back everything that is in the knowledge
+ * base — with a Delete on each one. HR only, which `RequireRole`
+ * enforces here and Auth Check (ON-14) enforces again on the request:
+ * the page's own guard is a courtesy to the person, not the control.
  *
- * Two things about this page are deliberate and would be easy to get
+ * Four things about this page are deliberate and would be easy to get
  * wrong by being more optimistic.
  *
  * **The upload has two halves, and only the first has a percentage.**
@@ -18,25 +19,47 @@
  * while the server works reads as a hung page, so this says "Reading the
  * document" instead and stops claiming a number it does not have.
  *
- * **The pill is the upload's state, not the document's.** The Interface
- * Contracts define no status field for a document — `GET /api/documents`
- * is specified as "The uploaded documents" and the backend's response
- * carries id, filename, content type, size and uploaded-at, nothing more.
- * So rather than invent a status vocabulary, the pill reports what this
- * page actually witnessed happening.
+ * **The upload's pill is the upload's state, not the document's.** The
+ * Interface Contracts define no status field for a document, so rather
+ * than invent a status vocabulary the pill reports what this page
+ * actually witnessed happening.
+ *
+ * **A listed document's pill is its section count, and nothing more.**
+ * That is the one thing the list can honestly say: a document with
+ * sections has text an answer can be built from, and a document with
+ * none has nothing and cannot be cited. It is not a claim that this
+ * document will be cited — retrieval returns the five sections closest
+ * to a question — and it is not a processing state, because the backend
+ * reports none.
+ *
+ * **Nothing is shown as gone before the server says so.** The list is
+ * re-read from the server after an upload and after a delete rather than
+ * being edited in place. Removing a row optimistically would tell an HR
+ * administrator a policy had been withdrawn while employees went on
+ * being answered from it.
  */
-import { useCallback, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 
 import { ApiError, NetworkError, uploadDocument, type UploadedDocument } from '../api'
 import {
+  UnreadableListError,
+  deleteDocument,
+  listDocuments,
+  type ListedDocument,
+} from '../api/documents'
+import {
   Button,
   Card,
+  EmptyState,
+  ErrorState,
   FileDropzone,
   ProgressRing,
+  Skeleton,
   StatusPill,
   formatFileSize,
   type StatusVariant,
 } from '../components'
+import { FileText } from '../components/icons'
 import { useSession } from '../session/SessionContext'
 import './DocumentsPage.css'
 
@@ -105,9 +128,177 @@ function fileOf(upload: Upload): File | null {
   return upload.phase === 'idle' || upload.phase === 'done' ? null : upload.file
 }
 
+// --- the list of what is in the knowledge base (ON-16) ----------------
+
+export const LIST_LABEL = 'In the knowledge base'
+export const LOADING_LABEL = 'Loading the documents'
+
+export const EMPTY_TITLE = 'Nothing is in the knowledge base yet'
+export const EMPTY_DETAIL =
+  'Upload a PDF or TXT document above and employees can ask questions about it. Until then every question gets the HR fallback.'
+
+export const LOAD_FAILED_TITLE = 'The documents could not be loaded'
+
+/** Said when the load failed in a way nothing here anticipated. */
+export const LOAD_FAILED_DETAIL = 'The documents could not be loaded. Please try again.'
+
+/**
+ * What the list's error state says, for any failure at all.
+ *
+ * **Every failure reaches this, including one nobody planned for.** The
+ * first version re-threw anything that was not an `ApiError` or a
+ * `NetworkError`, and a failure thrown out of the mount-time effect has
+ * nowhere to go: there is no error boundary above this page, so React
+ * unmounts the tree and an HR administrator is left looking at a blank
+ * screen with no retry on it. The reachable version of that was a 200
+ * carrying an object instead of a list — the page then threw a
+ * `TypeError` out of `.map` — but the blank screen was the problem, not
+ * that one route to it, so the catch no longer has a way to re-raise.
+ *
+ * The three classes whose message is shown are the three this code
+ * writes: the backend's own wording for a refusal, the standing sentence
+ * for a request that got no answer, and the one for a reply that was not
+ * a list. Anything else gets the sentence above, because an internal
+ * message is developer text and reads as gibberish on a page.
+ */
+export function loadFailureMessage(failure: unknown): string {
+  if (
+    failure instanceof ApiError ||
+    failure instanceof NetworkError ||
+    failure instanceof UnreadableListError
+  ) {
+    return failure.message
+  }
+  return LOAD_FAILED_DETAIL
+}
+
+export const DELETE_LABEL = 'Delete'
+export const CONFIRM_LABEL = 'Delete document'
+export const CANCEL_LABEL = 'Keep it'
+
+/**
+ * What the confirmation says, with the document named in it.
+ *
+ * Named, and not "this document": the list is a run of handbook
+ * chapters with names a few characters apart, and a dialog that does not
+ * say which one it is about is how the wrong chapter gets deleted.
+ */
+export function confirmQuestion(filename: string): string {
+  return `Delete “${filename}” from the knowledge base?`
+}
+
+export const CONFIRM_DETAIL =
+  'Its sections are removed from the search index as well, so no future answer can cite it. This cannot be undone — the document would have to be uploaded again.'
+
+/**
+ * What the page says about a listed document, as a pill.
+ *
+ * The section count *is* the status. The backend reports no other, and
+ * the count is a count of rows that exist rather than a state somebody
+ * invented: text that was split into sections can be retrieved, and a
+ * document with none cannot be. Zero should never happen — the upload
+ * discards a document whose text it could not split or embed — so it is
+ * shown as a fault rather than as a neutral "pending", because that is
+ * what it is.
+ */
+export function sectionsPill(sectionCount: number): {
+  label: string
+  variant: StatusVariant
+} {
+  if (sectionCount === 1) return { label: '1 section', variant: 'success' }
+  if (sectionCount > 1) return { label: `${String(sectionCount)} sections`, variant: 'success' }
+  return { label: 'No sections', variant: 'danger' }
+}
+
+export const NO_SECTIONS_DETAIL =
+  'This document has no sections, so no answer can cite it. Deleting it and uploading it again is the way to fix that.'
+
+/**
+ * The day a document was uploaded.
+ *
+ * The server's own date rather than the reader's, so two people looking
+ * at the same list see the same day against the same document. A
+ * timestamp that cannot be read says so rather than guessing at one.
+ */
+export function uploadedOn(iso: string): string {
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return 'Unknown'
+  return at.toISOString().slice(0, 10)
+}
+
+/** What the list is doing, as one value rather than a set of booleans. */
+type Documents =
+  | { phase: 'loading' }
+  | { phase: 'ready'; documents: ListedDocument[] }
+  | { phase: 'failed'; message: string }
+
+/**
+ * The confirmation that is open, if one is.
+ *
+ * `opener` is the Delete button that was pressed, kept so focus can go
+ * back to where it came from when the confirmation is dismissed. The DOM
+ * node itself rather than a React ref, because there is one of these
+ * buttons per row and a ref per row is a ref to keep in step with a list
+ * that changes under it.
+ */
+interface Confirming {
+  document: ListedDocument
+  opener: HTMLElement | null
+  deleting: boolean
+  /** The server's own words, when it refused the delete. */
+  error?: string
+}
+
+/**
+ * The confirmation's own spacing, as token references.
+ *
+ * These belong in `DocumentsPage.css` with the rest of the page's rules
+ * and should be moved there: `base.css` resets paragraph margins, so
+ * without them the question, the warning and the two buttons sit flush
+ * against each other. Every value is a custom property from ON-63
+ * rather than a measurement, so moving them changes where they are
+ * written and not what they say.
+ */
+const CONFIRM_LAYOUT = {
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'flex-start',
+  gap: 'var(--space-3)',
+} as const
+
+const CONFIRM_ACTIONS = { display: 'flex', gap: 'var(--space-3)' } as const
+
 export default function DocumentsPage() {
   const { api } = useSession()
   const [upload, setUpload] = useState<Upload>({ phase: 'idle' })
+  const [documents, setDocuments] = useState<Documents>({ phase: 'loading' })
+  const [confirming, setConfirming] = useState<Confirming | null>(null)
+  /** The last thing that happened, for a screen reader. */
+  const [announcement, setAnnouncement] = useState('')
+
+  const load = useCallback(
+    async (signal?: AbortSignal): Promise<void> => {
+      setDocuments({ phase: 'loading' })
+      try {
+        setDocuments({ phase: 'ready', documents: await listDocuments(api, { signal }) })
+      } catch (failure) {
+        // Our own abort on unmount, not a failure to report to anybody.
+        if (failure instanceof DOMException && failure.name === 'AbortError') return
+        // Everything else becomes the retryable error state. See
+        // `loadFailureMessage` for why nothing is re-thrown from here.
+        setDocuments({ phase: 'failed', message: loadFailureMessage(failure) })
+      }
+    },
+    [api],
+  )
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void load(controller.signal)
+    return () => {
+      controller.abort()
+    }
+  }, [load])
 
   const send = useCallback(
     async (file: File): Promise<void> => {
@@ -133,6 +324,11 @@ export default function DocumentsPage() {
           },
         })
         setUpload({ phase: 'done', document })
+        // The list is read again rather than having this document pushed
+        // on to the end of it. The row the server sends is the row the
+        // list shows - section count and all - and it arrives in the
+        // server's own order instead of wherever this page put it.
+        await load()
       } catch (failure) {
         if (failure instanceof ApiError || failure instanceof NetworkError) {
           setUpload({ phase: 'failed', file, message: failure.message, canRetry: canRetry(failure) })
@@ -141,7 +337,7 @@ export default function DocumentsPage() {
         throw failure
       }
     },
-    [api],
+    [api, load],
   )
 
   const choose = useCallback((file: File): void => {
@@ -154,6 +350,65 @@ export default function DocumentsPage() {
     // above a validation message about a different file entirely.
     setUpload({ phase: 'idle' })
   }, [])
+
+  const ask = useCallback((row: ListedDocument, opener: HTMLElement | null): void => {
+    setConfirming({ document: row, opener, deleting: false })
+  }, [])
+
+  /** Dismissed without deleting anything. */
+  const dismiss = useCallback((): void => {
+    const opener = confirming?.opener ?? null
+    setConfirming(null)
+    // Back to the button that opened it. Guarded on `isConnected`
+    // because a list that has been re-read in the meantime has replaced
+    // that button, and focusing a detached node silently does nothing
+    // while leaving focus on the body - which is worse than not trying.
+    if (opener !== null && opener.isConnected) opener.focus()
+  }, [confirming])
+
+  const remove = useCallback(
+    async (row: ListedDocument): Promise<void> => {
+      setConfirming((current) =>
+        current === null ? null : { ...current, deleting: true, error: undefined },
+      )
+
+      try {
+        await deleteDocument(api, row.id)
+        setConfirming(null)
+        // Announced rather than focused. The confirmation and the row it
+        // was in both go at this point, so there is no longer anything
+        // here that focus came from; the live region below is what tells
+        // a screen reader the document is gone.
+        setAnnouncement(`“${row.filename}” was removed from the knowledge base.`)
+        // Re-read rather than filtered out here: the server is what
+        // decides what is in the knowledge base, and a row removed
+        // locally would hide a delete that only half happened.
+        await load()
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.status === 404) {
+          // Somebody else removed it first. There is nothing left to
+          // confirm, and the thing to fix is the stale list.
+          setConfirming(null)
+          setAnnouncement(
+            `“${row.filename}” had already been removed. The list has been reloaded.`,
+          )
+          await load()
+          return
+        }
+        if (failure instanceof ApiError || failure instanceof NetworkError) {
+          // The confirmation stays open with the server's own words in
+          // it, so Delete can be pressed again without hunting for the
+          // row a second time.
+          setConfirming((current) =>
+            current === null ? null : { ...current, deleting: false, error: failure.message },
+          )
+          return
+        }
+        throw failure
+      }
+    },
+    [api, load],
+  )
 
   const busy = upload.phase === 'sending' || upload.phase === 'reading'
   const ready = fileOf(upload)
@@ -193,6 +448,259 @@ export default function DocumentsPage() {
           onRetry={upload.canRetry ? () => void send(upload.file) : undefined}
         />
       )}
+
+      {/* Polite: a document being removed is an action's result, not a
+          problem. Always rendered, because a live region added to the
+          page at the same moment as its text is a region most screen
+          readers do not announce. */}
+      <p aria-live="polite" className="visually-hidden">
+        {announcement}
+      </p>
+
+      <h2 className="section-label">{LIST_LABEL}</h2>
+
+      {documents.phase === 'loading' && (
+        /* The shape of a document card, in the card it is loading into. */
+        <Card accent="documents">
+          <Skeleton label={LOADING_LABEL} lines={3} />
+        </Card>
+      )}
+
+      {documents.phase === 'failed' && (
+        <ErrorState
+          description={documents.message}
+          onRetry={() => {
+            void load()
+          }}
+          title={LOAD_FAILED_TITLE}
+        />
+      )}
+
+      {documents.phase === 'ready' && documents.documents.length === 0 && (
+        <EmptyState description={EMPTY_DETAIL} icon={<FileText />} title={EMPTY_TITLE} />
+      )}
+
+      {documents.phase === 'ready' &&
+        documents.documents.map((row) => (
+          <DocumentRow
+            confirming={confirming !== null && confirming.document.id === row.id ? confirming : undefined}
+            document={row}
+            key={row.id}
+            onCancel={dismiss}
+            onConfirm={() => {
+              void remove(row)
+            }}
+            onDelete={ask}
+          />
+        ))}
+    </div>
+  )
+}
+
+/**
+ * One document: what it is, whether it can be retrieved, and a Delete.
+ *
+ * The confirmation opens inside this card rather than over the page, so
+ * what is being deleted is never in doubt - it is attached to the row
+ * that was pressed, under the heading that names the file. The Delete
+ * button stays rendered beside it, because it is where focus goes back
+ * to when the confirmation is dismissed.
+ */
+function DocumentRow({
+  confirming,
+  document: row,
+  onCancel,
+  onConfirm,
+  onDelete,
+}: {
+  /** Set when the confirmation for *this* document is open. */
+  confirming?: Confirming
+  document: ListedDocument
+  onCancel: () => void
+  onConfirm: () => void
+  onDelete: (row: ListedDocument, opener: HTMLElement | null) => void
+}) {
+  const pill = sectionsPill(row.section_count)
+
+  return (
+    <Card
+      accent="documents"
+      action={<StatusPill variant={pill.variant}>{pill.label}</StatusPill>}
+      // The filename names the card, which is what gives each document a
+      // region a screen reader can be moved to - and is how the heading
+      // above the confirmation says which document it is about.
+      label={row.filename}
+    >
+      <dl className="documents__facts">
+        <Fact label="Size">{formatFileSize(row.size_bytes)}</Fact>
+        <Fact label="Type">{row.content_type}</Fact>
+        <Fact label="Uploaded">
+          <time dateTime={row.uploaded_at}>{uploadedOn(row.uploaded_at)}</time>
+        </Fact>
+      </dl>
+
+      {row.section_count === 0 && <p className="documents__detail">{NO_SECTIONS_DETAIL}</p>}
+
+      <Button
+        onClick={(event) => {
+          onDelete(row, event.currentTarget)
+        }}
+        size="sm"
+        variant="danger"
+      >
+        {DELETE_LABEL}
+      </Button>
+
+      {confirming !== undefined && (
+        <ConfirmDelete confirming={confirming} onCancel={onCancel} onConfirm={onConfirm} />
+      )}
+    </Card>
+  )
+}
+
+/**
+ * The confirmation, which names the document it is about.
+ *
+ * Not `aria-modal`. The rest of the page stays reachable behind this -
+ * there is no overlay and no focus trap - and claiming otherwise would
+ * tell a screen reader the page is inert when it is not.
+ *
+ * What it does have is what makes a confirmation usable from a keyboard,
+ * stated as it behaves rather than as it reads best:
+ *
+ * - focus moves into it when it opens, onto Keep it;
+ * - **nothing it does itself takes focus out of it**, the request going
+ *   out and coming back refused included - see the effect below, which
+ *   is what makes that true rather than nearly true. Tabbing away is
+ *   another matter: the page behind is reachable on purpose and focus is
+ *   not dragged back from there;
+ * - **Escape dismisses it, except while the delete is in flight**, when
+ *   there is a request on its way whose answer this is the only place to
+ *   report;
+ * - dismissing it puts focus back on the Delete button that opened it,
+ *   as long as that button is still on the page. It is not if the list
+ *   was re-read while the confirmation was open - an upload finishing
+ *   does that - and `dismiss` then leaves focus where it is rather than
+ *   focusing a node that has been detached, which silently does nothing.
+ *
+ * The version of this before ON-16's review stated all four flatly, and
+ * on the path through a *refused* delete the second, third and fourth
+ * were all false. Both buttons are disabled while the request is in
+ * flight, a disabled button cannot hold focus, and nothing then put
+ * focus anywhere - so a refused delete left a keyboard user on `<body>`,
+ * at the top of the page, with a dialog still open in front of them and
+ * Escape doing nothing, because the key handler is bound to this element
+ * and fires only for keys pressed inside it. Opening the confirmation
+ * and dismissing it without deleting behaved exactly as described, which
+ * is why the tests were green and the docstring read as true.
+ */
+function ConfirmDelete({
+  confirming,
+  onCancel,
+  onConfirm,
+}: {
+  confirming: Confirming
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  const questionId = useId()
+  const detailId = useId()
+  const panel = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    // One move, when the request goes out, and it is what keeps the
+    // keyboard in this dialog for the rest of the dialog's life.
+    //
+    // Pressing Delete document disables both buttons, and a disabled
+    // button cannot hold focus - so unless something moves it, the
+    // browser leaves focus on `<body>`: outside the dialog, and out of
+    // reach of the key handler below, which is bound to this element and
+    // therefore fires only for keys pressed inside it. Focus goes on the
+    // panel rather than on a button because there is no enabled button
+    // to put it on. The panel is the `alertdialog`, so focusing it also
+    // announces the question and the warning again, and `tabIndex={-1}`
+    // is what makes it focusable at all.
+    //
+    // **Unconditional, and that is the point.** Checking first whether
+    // focus is already inside the dialog is not enough: when this runs,
+    // focus is still on the button that has just been disabled, so the
+    // check passes, nothing moves, and the browser takes focus off that
+    // button afterwards. Measured in jsdom with a `focusout` listener -
+    // this effect sees the Confirm button focused, the next event is a
+    // focusout from it, and the click resolves with focus on the body.
+    //
+    // Nothing is needed when the request comes back refused. Focus is
+    // already on the panel and nothing takes it off: the panel is not a
+    // control, so it never gets disabled, and React re-renders the
+    // buttons inside it rather than replacing it. A second move for that
+    // case was written and taken out again - it could only ever fire for
+    // somebody who had deliberately tabbed out to the page behind, which
+    // is reachable on purpose here, and hauling them back from there is
+    // not an improvement.
+    if (!confirming.deleting) return
+    panel.current?.focus()
+  }, [confirming.deleting])
+
+  return (
+    <div
+      aria-describedby={detailId}
+      aria-labelledby={questionId}
+      className="documents__confirm"
+      ref={panel}
+      style={CONFIRM_LAYOUT}
+      // Not in the tab order - -1 - but focusable from script, which is
+      // what the effect above needs and what keeps Escape working.
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        // Not while the delete is in flight: Escape would close a
+        // confirmation whose request is still on its way to the server,
+        // and the page would then have nowhere to report the answer.
+        if (event.key === 'Escape' && !confirming.deleting) onCancel()
+      }}
+      role="alertdialog"
+    >
+      <p className="documents__detail" id={questionId}>
+        {confirmQuestion(confirming.document.filename)}
+      </p>
+      <p className="documents__detail" id={detailId}>
+        {CONFIRM_DETAIL}
+      </p>
+
+      {confirming.error !== undefined && (
+        /* role="alert" so a refused delete is announced when it appears.
+           The text is the backend's own wording - it knows why it
+           refused, and this page does not. */
+        <p className="documents__detail" role="alert">
+          {confirming.error}
+        </p>
+      )}
+
+      <div className="documents__confirm-actions" style={CONFIRM_ACTIONS}>
+        <Button
+          // `loading` is what stops a second press, and a second DELETE
+          // would be answered 404 because the first one succeeded.
+          loading={confirming.deleting}
+          onClick={onConfirm}
+          size="sm"
+          variant="danger"
+        >
+          {CONFIRM_LABEL}
+        </Button>
+        <Button
+          // Focus lands here: the option that changes nothing is where a
+          // confirmation should open, and a stray Enter then keeps the
+          // document rather than deleting it.
+          autoFocus
+          // Not while the delete is in flight. Keeping it pressable would
+          // offer a way out that does not cancel the request.
+          disabled={confirming.deleting}
+          onClick={onCancel}
+          size="sm"
+          variant="secondary"
+        >
+          {CANCEL_LABEL}
+        </Button>
+      </div>
     </div>
   )
 }

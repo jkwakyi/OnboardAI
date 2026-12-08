@@ -17,10 +17,30 @@
  *
  * That ordering is read off the code, not measured: this file ran green 19
  * times in a row before the awaits were added and 5 times after, so the
- * leak was never reproduced here. A reviewer running the full suite did
- * report one failure in this file. The awaits end each sign-in inside its
+ * leak was never reproduced here. The awaits end each sign-in inside its
  * own test either way, which is why they are here, and nobody should read
  * them as a fault that was caught in the act.
+ *
+ * **The failure a reviewer did see in this file was a different thing
+ * entirely, and it is fixed.** A sign-in lands on a page, and a page
+ * makes its own requests: the Documents page reads `GET /api/documents`
+ * the moment it mounts. The stub below used to answer *every* request
+ * with the login body, so that GET came back as a 200 carrying
+ * `{ token: ... }` - which the Documents page then rendered as a list
+ * and threw a TypeError on, taking the whole tree down and the heading
+ * `finishes the journey the guard interrupted` was looking for with it.
+ * No backend was involved, so it would have flaked in CI too. Reproduced
+ * here, twice out of two runs, before anything was changed.
+ *
+ * **What fixes it is `listDocuments` refusing a reply that is not a list
+ * (ON-16), not the stub below.** Measured: with the page's check in
+ * place and the old one-answer-for-everything stub put back, this file
+ * ran green 5 times out of 5. `backendReplying` answers by path anyway,
+ * because a stub that hands a page a reply of the wrong shape is a stub
+ * that tests the wrong thing, and because an unknown path now comes back
+ * as a 501 naming itself - so the next page that reads something on
+ * mount shows up here as that request rather than as a heading that
+ * mysteriously is not there.
  */
 import userEvent from '@testing-library/user-event'
 import { screen, waitFor } from '@testing-library/react'
@@ -33,17 +53,50 @@ import { UNUSABLE_TOKEN_MESSAGE } from './LoginPage'
 const EMAIL = 'employee@onboardai.example'
 const PASSWORD = 'a development password'
 
+/** What the pages a sign-in lands on read as soon as they mount. */
+const ON_MOUNT: Record<string, unknown> = {
+  // The Admin Upload Page's list of the knowledge base (ON-16).
+  '/api/documents': [],
+  // The HR Inbox's list of escalations (ON-21).
+  '/api/escalations': [],
+}
+
+/**
+ * A backend that answers the login request with `body`, and the pages'
+ * own requests with what they are for.
+ *
+ * By path, not with one answer for everything. A stub that answers every
+ * request with the login body hands the page a reply of the wrong shape,
+ * and a page that renders what it is given then fails somewhere that has
+ * nothing to do with signing in. Anything neither the Login API nor a
+ * landing page asks for is a 501 naming the path, so a new mount-time
+ * request shows up here as itself rather than as a page that reached the
+ * network.
+ */
 function backendReplying(
   body: unknown,
   { status = 200, headers = {} as Record<string, string> } = {},
 ) {
-  const fetchImpl = vi.fn(
-    async () =>
-      new Response(JSON.stringify(body), {
+  const fetchImpl = vi.fn(async (url: unknown, init?: RequestInit) => {
+    const path = new URL(String(url), 'http://localhost').pathname
+    if ((init?.method ?? 'GET') === 'POST' && path.endsWith('/auth/login')) {
+      return new Response(JSON.stringify(body), {
         status,
         headers: { 'Content-Type': 'application/json', ...headers },
-      }),
-  )
+      })
+    }
+    const onMount = Object.entries(ON_MOUNT).find(([known]) => path.endsWith(known))
+    if (onMount !== undefined) {
+      return new Response(JSON.stringify(onMount[1]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return new Response(JSON.stringify({ detail: `No stub for ${init?.method ?? 'GET'} ${path}` }), {
+      status: 501,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  })
   vi.stubGlobal('fetch', fetchImpl)
   return fetchImpl
 }
