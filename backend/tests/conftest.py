@@ -82,6 +82,10 @@ def db_session():
     Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=False) as session:
         yield session
+    # Close the pooled connection now rather than whenever the garbage
+    # collector gets to it, which otherwise surfaces as a ResourceWarning
+    # ("unclosed database") per test once coverage tracing is on.
+    engine.dispose()
 
 
 @pytest.fixture

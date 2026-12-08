@@ -1,5 +1,7 @@
 # OnboardAI
 
+[![CI](https://github.com/jkwakyi/OnboardAI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jkwakyi/OnboardAI/actions/workflows/ci.yml)
+
 **An AI assistant that answers new employees' HR questions from your company's own documents — and admits when it doesn't know.**
 
 Starting a job means asking a hundred small questions. How much holiday do I

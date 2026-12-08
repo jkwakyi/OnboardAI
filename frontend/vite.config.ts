@@ -230,5 +230,14 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
+    // Used only when tests run with --coverage, which CI does on every run.
+    // The provider is installed by CI (see .github/workflows/ci.yml); to run
+    // it locally, install @vitest/coverage-v8 at the same version as vitest.
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'json-summary', 'html'],
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['src/**/*.test.{ts,tsx}', 'src/test/**', 'src/**/*.d.ts', 'src/main.tsx'],
+    },
   },
 })

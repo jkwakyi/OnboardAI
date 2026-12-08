@@ -33,6 +33,8 @@ dev = [
     "ruff>=0.8,<0.16",
     # Generates the handbook PDFs from their TXT sources (ON-12).
     "reportlab>=4.2,<5",
+    # Measures test coverage; CI publishes the report on every run.
+    "pytest-cov>=6.0,<8",
 ]
 
 [build-system]
@@ -57,3 +59,14 @@ markers = [
     "integration: needs PostgreSQL and ChromaDB running (docker compose up -d)",
     "handbook: checks the synthetic handbook corpus in data/handbook",
 ]
+
+# Coverage is opt-in, so a plain `pytest` stays as fast as before:
+#   pytest --cov
+# CI always runs it and publishes the report (see .github/workflows/ci.yml).
+[tool.coverage.run]
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+precision = 1
+skip_empty = true
