@@ -153,6 +153,61 @@ def test_a_url_that_cannot_be_dialled_is_refused():
         Settings(llm_api_url="127.0.0.1:11434/api/generate")
 
 
+# --- the relevance threshold (ON-24, ON-46) ----------------------------
+
+
+def test_the_shipped_threshold_is_the_one_on_7_december_2026_was_measured():
+    """The literal, so the number cannot drift without somebody deciding to.
+
+    0.42 was measured against OpenAI `text-embedding-3-small` on
+    7 December 2026 over the thirty-question evaluation set; the evidence
+    is in `docs/evaluation/results-2026-12-07.md`. It replaced 0.22,
+    which had been measured against the mock embedder (TD-30).
+
+    A threshold is only valid for the embedding model that produced the
+    scores, so this assertion is half of the guard: this one catches the
+    value moving, and `test_a_threshold_measured_for_another_embedding_model`
+    below says what else has to move with it.
+    """
+    assert Settings().relevance_threshold == 0.42
+
+
+def test_a_threshold_measured_for_another_embedding_model_is_stale():
+    """The threshold and the embedding model are one decision, not two.
+
+    Cosine similarities are not comparable across embedding models, so
+    the shipped threshold means nothing paired with a different model.
+    Nothing in the code can detect that, which is exactly why it is
+    written down here: if this assertion fails, somebody changed the model
+    and the threshold above now describes a distribution that no longer
+    exists. Re-run `scripts/run_evaluation.py` and change both.
+    """
+    settings = Settings()
+    assert settings.embedding_model == "text-embedding-3-small"
+    assert settings.embedding_dimensions == 1536
+
+
+def test_the_threshold_can_be_changed_from_the_environment(monkeypatch):
+    """A deployment with its own corpus will have its own distribution."""
+    monkeypatch.setenv("RELEVANCE_THRESHOLD", "0.55")
+    assert Settings().relevance_threshold == 0.55
+
+
+@pytest.mark.parametrize("unreachable", ["1.5", "-2", "42"])
+def test_a_threshold_no_cosine_similarity_could_reach_is_refused(monkeypatch, unreachable):
+    """Above 1.0 every employee gets the fallback forever and nothing says why."""
+    monkeypatch.setenv("RELEVANCE_THRESHOLD", unreachable)
+    with pytest.raises(ValidationError, match="no cosine similarity can reach"):
+        Settings()
+
+
+@pytest.mark.parametrize("reachable", ["1.0", "-1.0", "0.0"])
+def test_the_ends_of_the_cosine_range_are_allowed(monkeypatch, reachable):
+    """A score can be exactly 1.0 or -1.0, so a threshold there is reachable."""
+    monkeypatch.setenv("RELEVANCE_THRESHOLD", reachable)
+    assert Settings().relevance_threshold == float(reachable)
+
+
 # --- the Main Database connection pool (ON-77) -------------------------
 
 

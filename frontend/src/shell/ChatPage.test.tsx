@@ -23,16 +23,29 @@ import userEvent from '@testing-library/user-event'
 import { MAX_QUESTION_CHARACTERS } from '../api'
 import { EMPLOYEE_TOKEN, HR_TOKEN, renderApp } from '../test/renderApp'
 import {
+  CHECK_FOR_REPLIES_LABEL,
+  CHECK_FOR_REPLY_LABEL,
   EMPTY_TITLE,
   FALLBACK_LABEL,
+  HR_REPLY_LABEL,
+  NO_REPLY_YET,
   PRIVACY_NOTICE,
+  RATE_DOWN_LABEL,
+  RATE_UP_LABEL,
+  RATING_HELPER,
+  RATING_LABEL,
   SENT_TO_HR_DETAIL,
   SENT_TO_HR_LABEL,
   SEND_TO_HR_LABEL,
   WAITING_LABEL,
+  WITH_HR_DETAIL,
+  WITH_HR_LABEL,
+  WITH_HR_READING,
   canRetry,
   citationLabels,
   messageFor,
+  repliesIn,
+  withHrRows,
 } from './ChatPage'
 import { ApiError, NetworkError, UNKNOWN_MESSAGE } from '../api'
 
@@ -79,10 +92,57 @@ function jsonResponse(body: unknown, status = 200): Response {
   } as unknown as Response
 }
 
-/** Hold the next request open, and hand back the resolver. */
-function pending(): { resolve: (body: unknown) => void } {
+/**
+ * The stub answers by route, not by call order (ON-22).
+ *
+ * It used to be one `vi.fn` with a queue of `mockImplementationOnce`
+ * replies, which worked while the page made exactly one request per
+ * press. The page now reads `GET /api/escalations` as soon as it mounts,
+ * so a queue shared by every endpoint hands the mount read whatever the
+ * test had lined up for its first press — and every count and
+ * `mock.calls[1]` index in the file shifts by one.
+ *
+ * So each endpoint has a queue of its own and a standing reply, and the
+ * assertions below read `callsTo(route)` rather than a position in a
+ * single list. That makes them independent of how many requests anything
+ * else on the page made, which is what the first version of this file was
+ * quietly relying on.
+ */
+type Route = 'ask' | 'feedback' | 'escalate' | 'escalations' | 'other'
+
+function routeOf(url: string, init?: RequestInit): Route {
+  const method = init?.method ?? 'GET'
+  if (url.endsWith('/chat/ask')) return 'ask'
+  if (url.endsWith('/chat/feedback')) return 'feedback'
+  // One path, two routes: opening an escalation and reading the list.
+  if (url.endsWith('/escalations')) return method === 'POST' ? 'escalate' : 'escalations'
+  return 'other'
+}
+
+type Reply = () => Promise<Response>
+
+let queued: Record<Route, Reply[]>
+let standing: Record<Route, Reply>
+
+/** Answer the next request on this route with this body. */
+function answer(route: Route, body: unknown, status = 200): void {
+  queued[route].push(async () => jsonResponse(body, status))
+}
+
+/** Fail the next request on this route. */
+function fail(route: Route, failure: unknown): void {
+  queued[route].push(() => Promise.reject(failure))
+}
+
+/** Answer the next request on this route with a hand-built response. */
+function respond(route: Route, make: () => Response): void {
+  queued[route].push(async () => make())
+}
+
+/** Hold the next request on this route open, and hand back the resolver. */
+function pending(route: Route): { resolve: (body: unknown) => void } {
   let release!: (value: Response) => void
-  fetchMock.mockImplementationOnce(
+  queued[route].push(
     () =>
       new Promise<Response>((resolveWith) => {
         release = resolveWith
@@ -91,8 +151,30 @@ function pending(): { resolve: (body: unknown) => void } {
   return { resolve: (body) => release(jsonResponse(body)) }
 }
 
+/** The requests made to one route, oldest first. */
+function callsTo(route: Route): [string, RequestInit][] {
+  return (fetchMock.mock.calls as [string, RequestInit][]).filter(
+    ([url, init]) => routeOf(url, init) === route,
+  )
+}
+
 beforeEach(() => {
-  fetchMock = vi.fn(async () => jsonResponse(ANSWERED))
+  queued = { ask: [], feedback: [], escalate: [], escalations: [], other: [] }
+  standing = {
+    ask: async () => jsonResponse(ANSWERED),
+    feedback: async () => jsonResponse({ chat_log_id: ANSWERED.id, rating: 'up' }),
+    escalate: async () => jsonResponse(ESCALATION, 201),
+    // Nobody's escalations unless a test says otherwise. The mount read
+    // happens in every test in this file, so its standing reply has to be
+    // the one that says nothing rather than one that puts a panel on the
+    // screen of tests that are about something else.
+    escalations: async () => jsonResponse([]),
+    other: async () => jsonResponse({}),
+  }
+  fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const route = routeOf(String(url), init)
+    return (queued[route].shift() ?? standing[route])()
+  })
   globalThis.fetch = fetchMock as unknown as typeof fetch
 })
 
@@ -223,8 +305,8 @@ it('sends the question to the ask endpoint with the login token', async () => {
   open()
   await ask('How much paid time off do I accrue?')
 
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
-  const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+  await waitFor(() => expect(callsTo('ask')).toHaveLength(1))
+  const [url, init] = callsTo('ask')[0]
   expect(url).toMatch(/\/chat\/ask$/)
   expect(init.method).toBe('POST')
   expect(JSON.parse(init.body as string)).toEqual({
@@ -234,7 +316,7 @@ it('sends the question to the ask endpoint with the login token', async () => {
 })
 
 it('shows the question in the transcript while it waits', async () => {
-  const request = pending()
+  const request = pending('ask')
   open()
   await ask('How much paid time off do I accrue?')
 
@@ -246,7 +328,7 @@ it('shows the question in the transcript while it waits', async () => {
 })
 
 it('clears the box once the question is sent, so it is not asked twice', async () => {
-  pending()
+  pending('ask')
   open()
   await ask('How much paid time off do I accrue?')
 
@@ -254,7 +336,7 @@ it('clears the box once the question is sent, so it is not asked twice', async (
 })
 
 it('cannot send a second question while one is in flight', async () => {
-  pending()
+  pending('ask')
   open()
   await ask()
 
@@ -269,13 +351,13 @@ it('Enter does not send a second question while one is in flight', async () => {
    * not go through the button at all, so this is the one that proves
    * the guard exists. Found by fault injection.
    */
-  pending()
+  pending('ask')
   open()
   const user = await ask('First question')
 
   await user.type(screen.getByLabelText('Your question'), 'Second question{Enter}')
 
-  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(callsTo('ask')).toHaveLength(1)
 })
 
 it('shows the answer', async () => {
@@ -290,9 +372,7 @@ it('keeps earlier turns when another question is asked', async () => {
   const user = await ask('First question')
   await screen.findByText(ANSWERED.answer)
 
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ ...ANSWERED, id: 14, answer: 'A different answer.' }),
-  )
+  answer('ask', { ...ANSWERED, id: 14, answer: 'A different answer.' })
   await user.type(screen.getByLabelText('Your question'), 'Second question')
   await user.click(screen.getByRole('button', { name: 'Send' }))
 
@@ -307,11 +387,11 @@ it('sends on Enter and does not send on Shift+Enter', async () => {
   const box = screen.getByLabelText('Your question')
 
   await user.type(box, 'First line{Shift>}{Enter}{/Shift}second line')
-  expect(fetchMock).not.toHaveBeenCalled()
+  expect(callsTo('ask')).toHaveLength(0)
   expect(box).toHaveValue('First line\nsecond line')
 
   await user.type(box, '{Enter}')
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(callsTo('ask')).toHaveLength(1))
 })
 
 it('brings the newest turn into view', async () => {
@@ -364,16 +444,14 @@ it('names the document even when the backend sent none', () => {
 })
 
 it('shows every citation the answer carried', async () => {
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({
+  answer('ask', {
       ...ANSWERED,
       citations: [
         { section_id: 1, heading: 'One', document: 'a.txt' },
         { section_id: 2, heading: 'Two', document: 'b.txt' },
         { section_id: 3, heading: 'Three', document: 'c.txt' },
       ],
-    }),
-  )
+    })
   open()
   await ask()
 
@@ -384,7 +462,7 @@ it('shows every citation the answer carried', async () => {
 // --- the fallback, which is not a failure -----------------------------------
 
 it('shows the HR fallback message when fallback is true', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   await ask('What is the airspeed velocity of an unladen swallow?')
 
@@ -399,7 +477,7 @@ it('does not tint a fallback as a problem', async () => {
    * role and a retry button, both of which stay absent while the pill
    * turns red. Found by fault injection.
    */
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   await ask()
 
@@ -416,7 +494,7 @@ it('does not dress a fallback up as an error', async () => {
    * that the thing is broken, and the next step they take is to complain
    * rather than to ask HR.
    */
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   await ask()
 
@@ -426,7 +504,7 @@ it('does not dress a fallback up as an error', async () => {
 })
 
 it('offers no sources on a fallback, because there were none', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   await ask()
 
@@ -440,9 +518,7 @@ it('reads the fallback flag rather than guessing from empty citations', async ()
    * while still being an answer. Guessing from `citations.length` would
    * label it "No answer found" and hide text the model did produce.
    */
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ id: 15, answer: 'A real answer.', citations: [], fallback: false }),
-  )
+  answer('ask', { id: 15, answer: 'A real answer.', citations: [], fallback: false })
   open()
   await ask()
 
@@ -462,7 +538,7 @@ const ESCALATION = {
 }
 
 async function askAndFallBack() {
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   const user = await ask()
   await screen.findByText(FELL_BACK.answer)
@@ -496,12 +572,12 @@ it('sends the chat log id, and not the question', async () => {
    * how HR's inbox fills with questions nobody asked.
    */
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-  const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit]
+  await waitFor(() => expect(callsTo('escalate')).toHaveLength(1))
+  const [url, init] = callsTo('escalate')[0]
   expect(url).toMatch(/\/escalations$/)
   expect(init.method).toBe('POST')
   expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: FELL_BACK.id })
@@ -525,49 +601,70 @@ function findConfirmation(): Promise<HTMLElement> {
 
 it('says the question is with HR once it is sent', async () => {
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
   expect(await findConfirmation()).toHaveTextContent(SENT_TO_HR_DETAIL)
 })
 
-it('promises no reply, because there is nowhere for one to arrive', async () => {
+it('says where a reply appears without pretending it arrives on its own', async () => {
   /**
-   * It used to say "HR has your question and will reply to you here".
-   * Nothing replies: HR reading an escalation is ON-21 and an employee
-   * seeing a reply is ON-22, and neither is built. So the page said the
-   * one thing it could not deliver, and an employee who believed it
-   * waited on this page for something that cannot come (ON-76).
+   * This replaces a test that required the card to say nothing about a
+   * reply at all. That was right while nothing replied — HR reading an
+   * escalation was ON-21 and an employee seeing a reply was ON-22, and
+   * neither was built, so the old wording ("HR has your question and
+   * will reply to you here") left an employee waiting on this page for
+   * something that could not come (ON-76).
    *
-   * **Read over the whole card, not the confirmation alone.** The
+   * Both halves are built now, so the card may name the place. What it
+   * still may not do is imply the reply turns up by itself: nothing
+   * pushes to this page and nothing polls, so the only thing that makes
+   * a reply visible is the button — and the card has to be the thing
+   * that says so, not this test.
+   *
+   * **Read over the whole card, not the confirmation alone.** The old
    * promise was in two places: the confirmation, and the fallback answer
    * printed straight above the button, which comes from the Gateway. An
-   * earlier version of this test scoped these assertions to the
+   * earlier version of this test scoped its assertions to the
    * confirmation's `<span>` and passed with "someone will reply to you
-   * here" on screen in larger and earlier text. A test named for a
-   * promise the page does not make has to fail if any part of the card
-   * makes it.
+   * here" on screen in larger and earlier text.
    */
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
   await findConfirmation()
 
   const card = screen.getByRole('region', { name: /you asked/i })
-  // That the answer is inside what is being read, so the two negatives
-  // below are made over the card's real text rather than over nothing.
+  // That the answer is inside what is being read, so the negative below
+  // is made over the card's real text rather than over nothing.
   expect(card).toHaveTextContent(FELL_BACK.answer)
-  expect(card.textContent).not.toMatch(/repl/i)
-  // The word, so "there" and "where" do not count as promises.
-  expect(card.textContent).not.toMatch(/\bhere\b/i)
+  expect(card.textContent).not.toMatch(/will reply|we will|notif|automatic/i)
+  // And the thing it tells the employee to press is on the card.
+  expect(
+    within(card).getByRole('button', { name: CHECK_FOR_REPLY_LABEL }),
+  ).toBeInTheDocument()
 })
 
 it('confirms the sending in words that cannot quietly change', () => {
-  // The literal, like the fallback wording tests: a promise of a reply
-  // creeping back in has to fail something.
-  expect(SENT_TO_HR_DETAIL).toBe('It is saved for HR to review.')
+  // The literal, like the fallback wording tests: a promise that a reply
+  // turns up by itself creeping back in has to fail something.
+  expect(SENT_TO_HR_DETAIL).toBe(
+    'It is saved for HR to review. A reply does not arrive on its own — press ' +
+      'Check for a reply to see it on this question. It is also listed under ' +
+      'Your questions with HR when you open this page again.',
+  )
+})
+
+it('names a control that exists, rather than telling the employee to press nothing', () => {
+  /**
+   * The copy and the control cannot drift apart. A sentence naming a
+   * button nobody drew is worse than saying nothing: the employee goes
+   * looking, finds no such thing, and is back to waiting for a reply
+   * that will not arrive on its own.
+   */
+  expect(SENT_TO_HR_DETAIL).toContain(CHECK_FOR_REPLY_LABEL)
 })
 
 it('announces that the question reached HR', async () => {
@@ -579,7 +676,7 @@ it('announces that the question reached HR', async () => {
    * there whether or not anybody is told about it.
    */
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
@@ -592,7 +689,7 @@ it('replaces the button rather than disabling it', async () => {
    * is done", and the two look identical while meaning opposite things.
    */
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
   await screen.findByText(new RegExp(SENT_TO_HR_LABEL))
@@ -602,7 +699,7 @@ it('replaces the button rather than disabling it', async () => {
 
 it('cannot be pressed twice while it is being sent', async () => {
   const user = await askAndFallBack()
-  const held = pending()
+  const held = pending('escalate')
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
@@ -612,7 +709,7 @@ it('cannot be pressed twice while it is being sent', async () => {
 
 it('reports a failure to send and leaves the button there to try again', async () => {
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')))
+  fail('escalate', new TypeError('Failed to fetch'))
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
@@ -622,9 +719,7 @@ it('reports a failure to send and leaves the button there to try again', async (
 
 it('shows the backend wording when it refuses to escalate', async () => {
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ detail: 'That answer could not be found.' }, 404),
-  )
+  answer('escalate', { detail: 'That answer could not be found.' }, 404)
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
@@ -637,19 +732,17 @@ it('sends only the fallback that was pressed', async () => {
    * offer its button - sharing one piece of state between them would
    * mark both as sent and lose the second question entirely.
    */
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   const user = await ask('First unanswerable question')
   await screen.findByText(FELL_BACK.answer)
 
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ ...FELL_BACK, id: 99, answer: 'A second fallback answer.' }),
-  )
+  answer('ask', { ...FELL_BACK, id: 99, answer: 'A second fallback answer.' })
   await user.type(screen.getByLabelText('Your question'), 'Second unanswerable question')
   await user.click(screen.getByRole('button', { name: 'Send' }))
   await screen.findByText('A second fallback answer.')
 
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
   const buttons = screen.getAllByRole('button', { name: SEND_TO_HR_LABEL })
   expect(buttons).toHaveLength(2)
   await user.click(buttons[0])
@@ -659,32 +752,28 @@ it('sends only the fallback that was pressed', async () => {
 })
 
 it('sends the id of the fallback it belongs to, not the newest one', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse(FELL_BACK))
+  answer('ask', FELL_BACK)
   open()
   const user = await ask('First unanswerable question')
   await screen.findByText(FELL_BACK.answer)
 
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ ...FELL_BACK, id: 99, answer: 'A second fallback answer.' }),
-  )
+  answer('ask', { ...FELL_BACK, id: 99, answer: 'A second fallback answer.' })
   await user.type(screen.getByLabelText('Your question'), 'Second unanswerable question')
   await user.click(screen.getByRole('button', { name: 'Send' }))
   await screen.findByText('A second fallback answer.')
 
-  fetchMock.mockImplementationOnce(async () => jsonResponse(ESCALATION, 201))
+  answer('escalate', ESCALATION, 201)
   await user.click(screen.getAllByRole('button', { name: SEND_TO_HR_LABEL })[0])
 
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
-  const [, init] = fetchMock.mock.calls[2] as [string, RequestInit]
+  await waitFor(() => expect(callsTo('escalate')).toHaveLength(1))
+  const [, init] = callsTo('escalate')[0]
   expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: FELL_BACK.id })
 })
 
 // --- failures, which are failures ---------------------------------------------
 
 it('shows the backend wording when the server refuses the question', async () => {
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ detail: 'The answer could not be recorded. Please try again.' }, 500),
-  )
+  answer('ask', { detail: 'The answer could not be recorded. Please try again.' }, 500)
   open()
   await ask()
 
@@ -693,7 +782,7 @@ it('shows the backend wording when the server refuses the question', async () =>
 })
 
 it('offers a retry for a server that broke', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse({ detail: 'Server fell over.' }, 500))
+  answer('ask', { detail: 'Server fell over.' }, 500)
   open()
   const user = await ask()
 
@@ -704,14 +793,14 @@ it('offers a retry for a server that broke', async () => {
 })
 
 it('asks the same question again on retry, not an empty one', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse({ detail: 'Server fell over.' }, 500))
+  answer('ask', { detail: 'Server fell over.' }, 500)
   open()
   const user = await ask('How many company holidays are there?')
 
   await user.click(await screen.findByRole('button', { name: 'Try again' }))
 
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-  const [, init] = fetchMock.mock.calls[1] as [string, RequestInit]
+  await waitFor(() => expect(callsTo('ask')).toHaveLength(2))
+  const [, init] = callsTo('ask')[1]
   expect(JSON.parse(init.body as string)).toEqual({
     question: 'How many company holidays are there?',
   })
@@ -727,14 +816,12 @@ it('a retry replaces only the turn being retried', async () => {
   const user = await ask('First question')
   await screen.findByText(ANSWERED.answer)
 
-  fetchMock.mockImplementationOnce(async () => jsonResponse({ detail: 'Server fell over.' }, 500))
+  answer('ask', { detail: 'Server fell over.' }, 500)
   await user.type(screen.getByLabelText('Your question'), 'Second question')
   await user.click(screen.getByRole('button', { name: 'Send' }))
   await screen.findByRole('alert')
 
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ ...ANSWERED, id: 16, answer: 'The second answer.' }),
-  )
+  answer('ask', { ...ANSWERED, id: 16, answer: 'The second answer.' })
   await user.click(screen.getByRole('button', { name: 'Try again' }))
 
   expect(await screen.findByText('The second answer.')).toBeInTheDocument()
@@ -744,9 +831,7 @@ it('a retry replaces only the turn being retried', async () => {
 })
 
 it('offers no retry for a question the server will never accept', async () => {
-  fetchMock.mockImplementationOnce(async () =>
-    jsonResponse({ detail: 'The question cannot be blank.' }, 422),
-  )
+  answer('ask', { detail: 'The question cannot be blank.' }, 422)
   open()
   await ask()
 
@@ -755,7 +840,7 @@ it('offers no retry for a question the server will never accept', async () => {
 })
 
 it('reports an unreachable server rather than failing silently', async () => {
-  fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')))
+  fail('ask', new TypeError('Failed to fetch'))
   open()
   await ask()
 
@@ -787,7 +872,7 @@ function unreadableResponse(status = 500): Response {
 
 it('turns a failure of a kind it has never seen into a turn that can be retried', async () => {
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
-  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  respond('ask', unreadableResponse)
   open()
   const user = await ask('How many company holidays are there?')
 
@@ -811,9 +896,7 @@ it('recovers from an aborted request, which the client rethrows untouched', asyn
    * request in the browser produces one.
    */
   vi.spyOn(console, 'error').mockImplementation(() => {})
-  fetchMock.mockImplementationOnce(() =>
-    Promise.reject(new DOMException('aborted', 'AbortError')),
-  )
+  fail('ask', new DOMException('aborted', 'AbortError'))
   open()
   await ask()
 
@@ -855,7 +938,7 @@ it('keeps an unexpected failure to the turn it happened on', async () => {
   const user = await ask('First question')
   await screen.findByText(ANSWERED.answer)
 
-  fetchMock.mockImplementationOnce(async () => unreadableResponse())
+  respond('ask', unreadableResponse)
   await user.type(screen.getByLabelText('Your question'), 'Second question')
   await user.click(screen.getByRole('button', { name: 'Send' }))
 
@@ -868,9 +951,7 @@ it('keeps an unexpected failure to the turn it happened on', async () => {
 it('reports an unexpected failure to send to HR instead of freezing the button', async () => {
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
   const user = await askAndFallBack()
-  fetchMock.mockImplementationOnce(() =>
-    Promise.reject(new DOMException('aborted', 'AbortError')),
-  )
+  fail('escalate', new DOMException('aborted', 'AbortError'))
 
   await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
 
@@ -880,7 +961,7 @@ it('reports an unexpected failure to send to HR instead of freezing the button',
 })
 
 it('can ask again after a failure', async () => {
-  fetchMock.mockImplementationOnce(async () => jsonResponse({ detail: 'Server fell over.' }, 500))
+  answer('ask', { detail: 'Server fell over.' }, 500)
   open()
   const user = await ask('First question')
   await screen.findByRole('alert')
@@ -948,4 +1029,981 @@ it('is the page an HR administrator reaches too', async () => {
   await ask()
 
   expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+})
+
+// --- rating an answer (ON-19) -----------------------------------------------------
+//
+// "Thumbs up or thumbs down on an answer, logged for manual review." The
+// acceptance criteria are that the thumbs are on each answer and that the
+// rating is saved with the chat it belongs to, so these press the real
+// buttons and read the real request.
+
+/** What POST /api/chat/feedback answers with. */
+function ratingSaved(chatLogId: number, rating: string) {
+  return { chat_log_id: chatLogId, rating }
+}
+
+function thumbs() {
+  return {
+    up: screen.getByRole('button', { name: RATE_UP_LABEL }),
+    down: screen.getByRole('button', { name: RATE_DOWN_LABEL }),
+  }
+}
+
+it('offers both thumbs on an answer', async () => {
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(screen.getByText(RATING_LABEL)).toBeInTheDocument()
+  expect(thumbs().up).toBeInTheDocument()
+  expect(thumbs().down).toBeInTheDocument()
+})
+
+it('offers both thumbs on a fallback too', async () => {
+  /**
+   * A fallback is a saved answer, and whether declining to answer was
+   * the right call is exactly what manual review wants to know.
+   */
+  await askAndFallBack()
+
+  expect(thumbs().up).toBeInTheDocument()
+  expect(thumbs().down).toBeInTheDocument()
+})
+
+it('offers no thumbs on a question that has not been answered yet', async () => {
+  /** There is no chat log to file a verdict against until it lands. */
+  pending('ask')
+  open()
+  await ask()
+
+  expect(screen.getByText(WAITING_LABEL)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: RATE_UP_LABEL })).not.toBeInTheDocument()
+})
+
+it('sends the rating with the id of the answer it is about', async () => {
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'up'))
+
+  await user.click(thumbs().up)
+
+  await waitFor(() => expect(callsTo('feedback')).toHaveLength(1))
+  const [url, init] = callsTo('feedback')[0]
+  expect(url).toMatch(/\/chat\/feedback$/)
+  expect(init.method).toBe('POST')
+  expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: ANSWERED.id, rating: 'up' })
+})
+
+it('sends a thumbs down as a thumbs down', async () => {
+  /**
+   * Both directions. A page that sent `up` whichever thumb was pressed
+   * would pass the test above, and a complaint recorded as approval is
+   * the one wrong value this table cannot afford.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'down'))
+
+  await user.click(thumbs().down)
+
+  await waitFor(() => expect(callsTo('feedback')).toHaveLength(1))
+  const [, init] = callsTo('feedback')[0]
+  expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: ANSWERED.id, rating: 'down' })
+})
+
+it('shows neither thumb as chosen before anybody votes', async () => {
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(thumbs().up).toHaveAttribute('aria-pressed', 'false')
+  expect(thumbs().down).toHaveAttribute('aria-pressed', 'false')
+})
+
+it('shows which way the employee voted, once the server has saved it', async () => {
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'down'))
+
+  await user.click(thumbs().down)
+
+  await waitFor(() => expect(thumbs().down).toHaveAttribute('aria-pressed', 'true'))
+  expect(thumbs().up).toHaveAttribute('aria-pressed', 'false')
+})
+
+it('makes the chosen thumb visibly chosen, not only chosen to a screen reader', async () => {
+  /**
+   * An employee has to be able to *see* which way they voted. The
+   * `aria-pressed` test above passes with both thumbs drawn identically,
+   * which is the same shape of gap as a fallback pill that turns red
+   * while every assertion about its role still holds.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'up'))
+
+  await user.click(thumbs().up)
+
+  await waitFor(() => expect(thumbs().up).toHaveClass('oa-button--primary'))
+  expect(thumbs().down).not.toHaveClass('oa-button--primary')
+})
+
+it('can be worked from the keyboard', async () => {
+  /**
+   * Real buttons, so Enter and Space activate them without this page
+   * arranging anything — and a `div` with a click handler would fail
+   * here while looking identical in every other test.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'up'))
+
+  thumbs().up.focus()
+  expect(thumbs().up).toHaveFocus()
+  await user.keyboard('{Enter}')
+
+  await waitFor(() => expect(callsTo('feedback')).toHaveLength(1))
+  expect(await screen.findByRole('button', { name: RATE_UP_LABEL })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+})
+
+it('lets the employee change their mind, and moves the chosen thumb with it', async () => {
+  /**
+   * The server keeps one verdict per person per answer and a second
+   * rating replaces the first, so neither thumb is ever disabled for
+   * having been pressed.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'up'))
+  await user.click(thumbs().up)
+  await waitFor(() => expect(thumbs().up).toHaveAttribute('aria-pressed', 'true'))
+
+  answer('feedback', ratingSaved(ANSWERED.id, 'down'))
+  await user.click(thumbs().down)
+
+  await waitFor(() => expect(thumbs().down).toHaveAttribute('aria-pressed', 'true'))
+  expect(thumbs().up).toHaveAttribute('aria-pressed', 'false')
+  // The second of the two votes, which is the correction.
+  const [, init] = callsTo('feedback')[1]
+  expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: ANSWERED.id, rating: 'down' })
+})
+
+it('does not claim a vote was recorded when the server refused it', async () => {
+  /**
+   * The one that matters. A thumb drawn as pressed says "HR has your
+   * verdict"; if the request was refused, the employee has told nobody
+   * anything and believes otherwise.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', { detail: 'That answer could not be found.' }, 404)
+
+  await user.click(thumbs().up)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('That answer could not be found.')
+  expect(thumbs().up).toHaveAttribute('aria-pressed', 'false')
+  expect(thumbs().up).not.toHaveClass('oa-button--primary')
+})
+
+it('leaves both thumbs pressable after a refusal', async () => {
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  fail('feedback', new TypeError('Failed to fetch'))
+
+  await user.click(thumbs().up)
+  await screen.findByRole('alert')
+
+  expect(thumbs().up).toBeEnabled()
+  expect(thumbs().down).toBeEnabled()
+})
+
+it('holds both thumbs while a vote is in flight', async () => {
+  /**
+   * Two requests racing would let the loser decide what the page shows,
+   * which is how a thumbs-down ends up drawn as approval.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  const held = pending('feedback')
+
+  await user.click(thumbs().up)
+
+  expect(thumbs().up).toBeDisabled()
+  expect(thumbs().down).toBeDisabled()
+  held.resolve(ratingSaved(ANSWERED.id, 'up'))
+  await waitFor(() => expect(thumbs().up).toHaveAttribute('aria-pressed', 'true'))
+})
+
+it('does not disturb the turn: no re-ask, and the citations stay', async () => {
+  /**
+   * Rating an answer is one POST. A page that re-read the turn, or threw
+   * it back into "Searching the HR documents…", would cost the employee
+   * the answer they were rating.
+   */
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  answer('feedback', ratingSaved(ANSWERED.id, 'up'))
+
+  await user.click(thumbs().up)
+  await waitFor(() => expect(thumbs().up).toHaveAttribute('aria-pressed', 'true'))
+
+  expect(screen.getByText(ANSWERED.answer)).toBeInTheDocument()
+  expect(screen.getByRole('list', { name: /drawn from/i })).toBeInTheDocument()
+  expect(screen.queryByText(WAITING_LABEL)).not.toBeInTheDocument()
+  // Two requests in all: the question, and the rating. Nothing re-asked.
+  expect(callsTo('ask')).toHaveLength(1)
+  expect(callsTo('feedback')).toHaveLength(1)
+})
+
+it('rates the answer the thumb belongs to, not the newest one', async () => {
+  /**
+   * Two answers in the transcript, the older one rated. Sharing one
+   * piece of state between them would file the verdict against the wrong
+   * question — and the one person whose opinion is worth reading would
+   * have it recorded about something else.
+   */
+  open()
+  const user = await ask('First question')
+  await screen.findByText(ANSWERED.answer)
+
+  answer('ask', { ...ANSWERED, id: 77, answer: 'A second answer.' })
+  await user.type(screen.getByLabelText('Your question'), 'Second question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+  await screen.findByText('A second answer.')
+
+  answer('feedback', ratingSaved(ANSWERED.id, 'down'))
+  await user.click(screen.getAllByRole('button', { name: RATE_DOWN_LABEL })[0])
+
+  await waitFor(() => expect(callsTo('feedback')).toHaveLength(1))
+  const [, init] = callsTo('feedback')[0]
+  expect(JSON.parse(init.body as string)).toEqual({ chat_log_id: ANSWERED.id, rating: 'down' })
+  // And only that answer's thumb is pressed.
+  await waitFor(() =>
+    expect(screen.getAllByRole('button', { name: RATE_DOWN_LABEL })[0]).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    ),
+  )
+  expect(screen.getAllByRole('button', { name: RATE_DOWN_LABEL })[1]).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  )
+})
+
+it('says what a rating is for, which is a person reading it', async () => {
+  /**
+   * "Logged for manual review, not used for automatic retraining" is the
+   * contracts' rule and also the honest answer to "what happens if I
+   * press this?". The literal, so it cannot quietly become a promise
+   * that the assistant learns from the vote — which nothing does.
+   */
+  expect(RATING_HELPER).toBe('Ratings are read by HR. They do not change the assistant.')
+
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(screen.getByText(RATING_HELPER)).toBeInTheDocument()
+})
+
+it('reports an unexpected failure rating an answer instead of freezing the thumbs', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  open()
+  const user = await ask()
+  await screen.findByText(ANSWERED.answer)
+  fail('feedback', new DOMException('aborted', 'AbortError'))
+
+  await user.click(thumbs().up)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(thumbs().up).toBeEnabled()
+  expect(logged).toHaveBeenCalled()
+})
+
+// --- the employee sees HR's reply (ON-22, E4) -------------------------------------
+//
+// `GET /api/escalations` serves an employee their own escalations and
+// nobody else's, and each row carries the chat log it was opened on — so a
+// reply can be shown against the question it answers. Nothing pushes and
+// nothing polls, so the list is read on mount and on a press; these cover
+// both reads, the two outcomes, and the request failing.
+
+const OPEN_ESCALATION = {
+  id: 4,
+  chat_log_id: FELL_BACK.id,
+  question: 'How much paid time off do I accrue?',
+  status: 'open',
+  hr_reply: null,
+  created_at: '2026-11-17T12:00:00Z',
+  resolved_at: null,
+  employee: { id: 1, full_name: 'Alex Rivera' },
+}
+
+const HR_ANSWER = 'You accrue eighteen days in your fourth year. Payroll can confirm it.'
+
+const RESOLVED_ESCALATION = {
+  ...OPEN_ESCALATION,
+  status: 'resolved',
+  hr_reply: HR_ANSWER,
+  resolved_at: '2026-11-18T09:30:00Z',
+}
+
+/** Ask, fall back, and send the question to HR. */
+async function askFallBackAndSend() {
+  const user = await askAndFallBack()
+  answer('escalate', ESCALATION, 201)
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+  await findConfirmation()
+  return user
+}
+
+// --- a fresh page: the reply has to be there without the conversation ----------
+//
+// This is the acceptance criterion ON-22 is for: "the Chat Page retrieves
+// the employee's escalations through GET /api/escalations", and a resolved
+// escalation shows HR's reply.
+//
+// It replaces a test that asserted the opposite - that the page made no
+// request on mount - which was written from the reasoning that a freshly
+// mounted page has no turns for a reply to belong to. That reasoning was
+// true and the conclusion was wrong: the transcript does not survive a
+// reload (TD-33) and an employee has no other page, so a reply shown only
+// against an on-screen turn is a reply they can never see. The escalation
+// carries the question, which is what lets the reply stand on its own.
+
+it('reads the employee’s escalations as soon as the page opens', async () => {
+  answer('escalations', [RESOLVED_ESCALATION])
+  open()
+
+  await waitFor(() => expect(callsTo('escalations')).toHaveLength(1))
+  const [url, init] = callsTo('escalations')[0]
+  expect(url).toMatch(/\/escalations$/)
+  expect(init.method).toBe('GET')
+  expect((init.headers as Record<string, string>).Authorization).toMatch(/^Bearer /)
+})
+
+it('shows HR’s reply on a fresh page, with the question it answers', async () => {
+  /**
+   * The whole of the ticket. Nothing has been asked in this session, so
+   * there is no turn for the reply to hang under - it has to carry the
+   * question itself, out of the escalation.
+   */
+  answer('escalations', [RESOLVED_ESCALATION])
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(within(panel).getByText(HR_ANSWER)).toBeInTheDocument()
+  expect(within(panel).getByText(RESOLVED_ESCALATION.question)).toBeInTheDocument()
+  expect(within(panel).getByText(HR_REPLY_LABEL)).toBeInTheDocument()
+})
+
+it('says a question is still waiting rather than leaving it off the page', async () => {
+  answer('escalations', [OPEN_ESCALATION])
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(within(panel).getByText(OPEN_ESCALATION.question)).toBeInTheDocument()
+  expect(within(panel).getByText(NO_REPLY_YET)).toBeInTheDocument()
+})
+
+it('lists several of each, replied ones first', async () => {
+  /**
+   * The reason an employee opens this page the next day is to find out
+   * whether HR answered. A reply underneath nine open questions is one
+   * they scroll past, so the replied ones come first - and inside each
+   * group the order is the server's, which is the queue order the HR
+   * Inbox shows.
+   */
+  answer('escalations', [
+    { ...OPEN_ESCALATION, id: 11, chat_log_id: 101, question: 'Open, oldest' },
+    { ...OPEN_ESCALATION, id: 12, chat_log_id: 102, question: 'Open, newer' },
+    { ...RESOLVED_ESCALATION, id: 13, chat_log_id: 103, question: 'Answered, oldest' },
+    { ...RESOLVED_ESCALATION, id: 14, chat_log_id: 104, question: 'Answered, newer' },
+  ])
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  const questions = within(panel)
+    .getAllByRole('listitem')
+    .map((item) => item.querySelector('p')?.textContent)
+
+  expect(questions).toEqual([
+    'Answered, oldest',
+    'Answered, newer',
+    'Open, oldest',
+    'Open, newer',
+  ])
+})
+
+it('says nothing at all to an employee who has never sent a question to HR', async () => {
+  /**
+   * An empty panel explaining what it would contain is a panel in the way
+   * of the question box, which is what the page is for.
+   */
+  open()
+  await waitFor(() => expect(callsTo('escalations')).toHaveLength(1))
+
+  expect(screen.queryByRole('region', { name: WITH_HR_LABEL })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: CHECK_FOR_REPLIES_LABEL })).not.toBeInTheDocument()
+})
+
+it('shows an HR administrator nothing, because the list it would get is everyone’s', async () => {
+  /**
+   * `GET /api/escalations` has two readers: it serves an employee their
+   * own escalations and an HR administrator the whole queue. This panel is
+   * the employee half, and `DEFAULT_PATH` sends both roles to /chat at
+   * sign-in - so without a role gate an HR administrator landed here and
+   * read every employee's question under "Your questions with HR", in the
+   * first person, with other people's replies beneath them.
+   *
+   * The rows below belong to two other people, which is exactly what the
+   * endpoint returns to HR.
+   */
+  answer('escalations', [RESOLVED_ESCALATION, OPEN_ESCALATION])
+  open(HR_TOKEN)
+
+  await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument())
+
+  expect(screen.queryByRole('region', { name: WITH_HR_LABEL })).not.toBeInTheDocument()
+  expect(screen.queryByText(RESOLVED_ESCALATION.question)).not.toBeInTheDocument()
+  expect(screen.queryByText(HR_ANSWER)).not.toBeInTheDocument()
+  expect(screen.queryByText(OPEN_ESCALATION.question)).not.toBeInTheDocument()
+  // And it does not ask for the list at all: an HR administrator opening
+  // the chat page has no use for the queue here, and reading it would put
+  // other people's questions one render away from the screen.
+  expect(callsTo('escalations')).toHaveLength(0)
+})
+
+it('does not put the same reply in two places', async () => {
+  /**
+   * A question still in the transcript keeps its reply on its own turn,
+   * under the answer it was escalated from. Listing it in the panel as
+   * well would show one reply twice, and an employee counting replies
+   * would be counting wrong.
+   */
+  const user = await askFallBackAndSend()
+  answer('escalations', [RESOLVED_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+  await screen.findByText(HR_ANSWER)
+
+  expect(screen.getAllByText(HR_ANSWER)).toHaveLength(1)
+  expect(screen.queryByRole('region', { name: WITH_HR_LABEL })).not.toBeInTheDocument()
+})
+
+it('reads the list again when the panel’s button is pressed', async () => {
+  /**
+   * The only other thing that makes a reply appear. Pressed once, so one
+   * more request than the mount read and no more: a page that polled
+   * would make them without being asked.
+   */
+  answer('escalations', [OPEN_ESCALATION])
+  open()
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+
+  answer('escalations', [RESOLVED_ESCALATION])
+  await userEvent
+    .setup()
+    .click(within(panel).getByRole('button', { name: CHECK_FOR_REPLIES_LABEL }))
+
+  expect(await screen.findByText(HR_ANSWER)).toBeInTheDocument()
+  expect(callsTo('escalations')).toHaveLength(2)
+})
+
+it('says in words that a reply does not arrive on its own', async () => {
+  /**
+   * Nothing pushes to this page and nothing polls, so the panel has to
+   * be the thing that says so - and it may not imply the list keeps
+   * itself up to date. The literal, like the escalation confirmation's,
+   * so a promise creeping back in fails something.
+   */
+  expect(WITH_HR_DETAIL).toBe(
+    'A reply does not arrive on its own. This list is read when the page opens, ' +
+      'and again when you press Check for replies.',
+  )
+  expect(WITH_HR_DETAIL).toContain(CHECK_FOR_REPLIES_LABEL)
+
+  answer('escalations', [OPEN_ESCALATION])
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(within(panel).getByText(WITH_HR_DETAIL)).toBeInTheDocument()
+  expect(panel.textContent).not.toMatch(/will reply|we will|notif|automatic/i)
+})
+
+it('tells the employee the panel exists, in the confirmation that names it', async () => {
+  /**
+   * The copy and the thing it names cannot drift apart: a sentence
+   * pointing at a panel nobody drew sends the employee looking for
+   * something that is not there.
+   */
+  expect(SENT_TO_HR_DETAIL).toContain(WITH_HR_LABEL)
+
+  answer('escalations', [OPEN_ESCALATION])
+  open()
+
+  // The escalation itself, not merely a panel in its loading state: a
+  // panel that only ever says "looking for replies" would satisfy a
+  // check for the region, which is what the first version of this did.
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(await within(panel).findByText(OPEN_ESCALATION.question)).toBeInTheDocument()
+})
+
+it('says it is looking while the mount read is in flight', async () => {
+  /**
+   * Not a nicety: the client waits up to thirty seconds, and a page that
+   * silently omits an escalation for that long is the page this ticket
+   * exists to replace.
+   */
+  const held = pending('escalations')
+  open()
+
+  expect(await screen.findByText(WITH_HR_READING)).toBeInTheDocument()
+
+  held.resolve([RESOLVED_ESCALATION])
+  expect(await screen.findByText(HR_ANSWER)).toBeInTheDocument()
+  expect(screen.queryByText(WITH_HR_READING)).not.toBeInTheDocument()
+})
+
+it('reports a failed mount read instead of quietly showing nothing', async () => {
+  fail('escalations', new TypeError('Failed to fetch'))
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(panel).toHaveTextContent(/could not be reached/i)
+  expect(within(panel).getByRole('button', { name: CHECK_FOR_REPLIES_LABEL })).toBeEnabled()
+})
+
+it('a failed mount read does not stop the employee asking a question', async () => {
+  /**
+   * The page's whole job. A list of escalations it could not fetch is one
+   * line in one panel, not a page that is over.
+   */
+  fail('escalations', new TypeError('Failed to fetch'))
+  open()
+  await screen.findByRole('region', { name: WITH_HR_LABEL })
+
+  await ask('How many company holidays are there?')
+
+  expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+})
+
+it('recovers from a failed mount read when the button is pressed', async () => {
+  fail('escalations', new TypeError('Failed to fetch'))
+  open()
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+
+  answer('escalations', [RESOLVED_ESCALATION])
+  await userEvent
+    .setup()
+    .click(within(panel).getByRole('button', { name: CHECK_FOR_REPLIES_LABEL }))
+
+  expect(await screen.findByText(HR_ANSWER)).toBeInTheDocument()
+  expect(screen.queryByText(/could not be reached/i)).not.toBeInTheDocument()
+})
+
+it('survives a mount read that is not a list', async () => {
+  /**
+   * The panel filters and sorts these rows and renders from them, so a
+   * reply that is not a list would throw inside a render rather than
+   * failing one request - which takes the whole page down.
+   */
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  answer('escalations', { not: 'a list' })
+  open()
+
+  const panel = await screen.findByRole('region', { name: WITH_HR_LABEL })
+  expect(panel).toHaveTextContent(UNKNOWN_MESSAGE)
+  // And the page still works.
+  await ask()
+  expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+  expect(logged).toHaveBeenCalled()
+})
+
+it('reads the escalations once, and does not poll', async () => {
+  /**
+   * A timer here would be a load nobody asked for and a decision nobody
+   * wrote down, so the clock is driven forward two minutes and the
+   * request count has to be unchanged.
+   *
+   * **The fake clock is installed before the page mounts, and that is
+   * the whole test.** Installed afterwards it passed with a 30-second
+   * `setInterval` added to the mount effect: the interval had already
+   * been armed on the real clock, which `vi.useFakeTimers` does not
+   * adopt, so advancing the fake one fired nothing and the test went
+   * green against the defect it exists to catch. Found by fault
+   * injection; do not move these two lines back down.
+   */
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  try {
+    answer('escalations', [OPEN_ESCALATION])
+    open()
+    await waitFor(() => expect(callsTo('escalations')).toHaveLength(1))
+
+    await vi.advanceTimersByTimeAsync(120_000)
+
+    expect(callsTo('escalations')).toHaveLength(1)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('stops waiting on the read when the employee leaves the page', async () => {
+  /**
+   * The mount read is aborted on unmount, so a page that has been left
+   * does not come back to set state on a component that is gone - and
+   * the API client passes the caller's signal through untouched, which
+   * is why this can be asserted on the request itself. Asserting that
+   * the reply is not on screen afterwards would pass with no controller
+   * at all: an unmounted page shows nothing either way.
+   */
+  pending('escalations')
+  const { unmount } = open()
+  await waitFor(() => expect(callsTo('escalations')).toHaveLength(1))
+
+  const [, init] = callsTo('escalations')[0]
+  expect(init.signal?.aborted).toBe(false)
+
+  unmount()
+
+  expect(init.signal?.aborted).toBe(true)
+})
+
+// --- a reply against the turn that produced it, inside one session -------------
+
+it('offers no way to check for a reply before the question is with HR', async () => {
+  /** There is no escalation yet, so there is nothing a reply is against. */
+  await askAndFallBack()
+
+  expect(screen.queryByRole('button', { name: CHECK_FOR_REPLY_LABEL })).not.toBeInTheDocument()
+})
+
+it('offers no way to check for a reply on an answered question', async () => {
+  open()
+  await ask()
+  await screen.findByText(ANSWERED.answer)
+
+  expect(screen.queryByRole('button', { name: CHECK_FOR_REPLY_LABEL })).not.toBeInTheDocument()
+})
+
+it('reads the escalations through GET /api/escalations when asked to', async () => {
+  const user = await askFallBackAndSend()
+  answer('escalations', [OPEN_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  await waitFor(() => expect(callsTo('escalations')).toHaveLength(2))
+  const [url, init] = callsTo('escalations')[1]
+  expect(url).toMatch(/\/escalations$/)
+  expect(init.method).toBe('GET')
+  expect((init.headers as Record<string, string>).Authorization).toMatch(/^Bearer /)
+})
+
+it("shows HR's reply once the escalation is resolved", async () => {
+  const user = await askFallBackAndSend()
+  answer('escalations', [RESOLVED_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  expect(await screen.findByText(HR_ANSWER)).toBeInTheDocument()
+  expect(screen.getByText(HR_REPLY_LABEL)).toBeInTheDocument()
+})
+
+it("puts HR's reply on the question it answers", async () => {
+  /**
+   * Two questions sent to HR, one of them answered. The reply carries
+   * the chat log it belongs to, so it has to appear inside that
+   * question's card and not the other one — which is the whole of what
+   * E4 means by "in the chat page".
+   */
+  answer('ask', FELL_BACK)
+  open()
+  const user = await ask('First unanswerable question')
+  await screen.findByText(FELL_BACK.answer)
+
+  answer('ask', { ...FELL_BACK, id: 99, answer: 'A second fallback answer.' })
+  await user.type(screen.getByLabelText('Your question'), 'Second unanswerable question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+  await screen.findByText('A second fallback answer.')
+
+  // Send both.
+  answer('escalate', ESCALATION, 201)
+  await user.click(screen.getAllByRole('button', { name: SEND_TO_HR_LABEL })[0])
+  answer('escalate', { ...ESCALATION, id: 5, chat_log_id: 99 }, 201)
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+  await waitFor(() =>
+    expect(screen.getAllByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toHaveLength(2),
+  )
+
+  // HR has answered the second question only.
+  answer('escalations', [
+      OPEN_ESCALATION,
+      { ...RESOLVED_ESCALATION, id: 5, chat_log_id: 99, hr_reply: HR_ANSWER },
+    ])
+  await user.click(screen.getAllByRole('button', { name: CHECK_FOR_REPLY_LABEL })[1])
+  await screen.findByText(HR_ANSWER)
+
+  const cards = screen.getAllByRole('region', { name: /you asked/i })
+  expect(cards[1]).toHaveTextContent(HR_ANSWER)
+  expect(cards[0]).not.toHaveTextContent(HR_ANSWER)
+})
+
+it('ignores a reply to a different question', async () => {
+  /**
+   * The list is every escalation this employee has, not this turn's. A
+   * page that took the first row with a reply in it would show somebody
+   * their answer about parking under their question about holiday.
+   */
+  const user = await askFallBackAndSend()
+  answer('escalations', [{ ...RESOLVED_ESCALATION, id: 9, chat_log_id: 4242 }])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  const card = await screen.findByRole('region', { name: /you asked/i })
+  expect(within(card).getByText(NO_REPLY_YET)).toBeInTheDocument()
+  expect(within(card).queryByText(HR_ANSWER)).not.toBeInTheDocument()
+  // Scoped to the card on purpose, and the scope is the point: the reply
+  // is to a question that is not in this transcript, so it does belong on
+  // the page - in the panel, where it carries its own question. What must
+  // not happen is it appearing under this turn.
+  expect(
+    within(screen.getByRole('region', { name: WITH_HR_LABEL })).getByText(HR_ANSWER),
+  ).toBeInTheDocument()
+})
+
+it('says so plainly when HR has not replied yet', async () => {
+  const user = await askFallBackAndSend()
+  answer('escalations', [OPEN_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  expect(await screen.findByText(NO_REPLY_YET)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toBeEnabled()
+})
+
+it('says nothing about a reply before anybody has looked', async () => {
+  /**
+   * "HR has not replied yet" is something this page knows only after a
+   * check. Showing it from the start would be a claim made out of an
+   * absence of information.
+   */
+  await askFallBackAndSend()
+
+  expect(screen.queryByText(NO_REPLY_YET)).not.toBeInTheDocument()
+})
+
+it('replaces the button with the reply rather than leaving both', async () => {
+  const user = await askFallBackAndSend()
+  answer('escalations', [RESOLVED_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+  await screen.findByText(HR_ANSWER)
+
+  expect(screen.queryByRole('button', { name: CHECK_FOR_REPLY_LABEL })).not.toBeInTheDocument()
+})
+
+it("announces HR's reply, because it appears where the button was", async () => {
+  /**
+   * The control that had focus is gone when the reply replaces it, so
+   * the change has to announce itself. Every other test here reads the
+   * text, and the text is there whether or not anybody is told about it.
+   *
+   * **Asserted on the reply's own block, not on any ancestor with the
+   * attribute.** `closest('[aria-live]')` was the first version of this
+   * and it passed with the attribute deleted: the transcript `<ol>` is
+   * itself a polite live region, so `closest` walked up and found that
+   * instead. Found by fault injection, which is the only reason this
+   * line is the one it is.
+   */
+  const user = await askFallBackAndSend()
+  answer('escalations', [RESOLVED_ESCALATION])
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  const live = (await screen.findByText(HR_ANSWER)).parentElement
+  expect(live).toHaveAttribute('aria-live', 'polite')
+  // And it is the reply's block rather than something that contains it.
+  expect(live).toHaveTextContent(HR_REPLY_LABEL)
+})
+
+it('cannot be pressed twice while it is checking', async () => {
+  const user = await askFallBackAndSend()
+  const held = pending('escalations')
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  expect(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toBeDisabled()
+  held.resolve([RESOLVED_ESCALATION])
+  await screen.findByText(HR_ANSWER)
+})
+
+it('reports a failed check and leaves the button there to try again', async () => {
+  const user = await askFallBackAndSend()
+  fail('escalations', new TypeError('Failed to fetch'))
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/could not be reached/i)
+  expect(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toBeEnabled()
+})
+
+it('a failed check does not stop the employee asking another question', async () => {
+  /**
+   * The chat is the thing that must keep working. A reply this page
+   * could not fetch is one turn's button that failed, not a page that is
+   * over.
+   */
+  const user = await askFallBackAndSend()
+  answer('escalations', { detail: 'Server fell over.' }, 500)
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+  await screen.findByRole('alert')
+
+  answer('ask', ANSWERED)
+  await user.type(screen.getByLabelText('Your question'), 'Another question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+
+  expect(await screen.findByText(ANSWERED.answer)).toBeInTheDocument()
+})
+
+it('survives a reply list that is not a list', async () => {
+  /**
+   * A page that called `.filter` on whatever came back and let the
+   * `TypeError` out of an async handler would freeze the button on a
+   * spinner with nothing to press (ON-75).
+   *
+   * The shape is stubbed explicitly. It used to arrive by accident, from
+   * a `fetch` stub that answered every unscripted request with one answer
+   * object — which meant the test depended on the stub's default rather
+   * than on anything it was asserting, and the route-keyed stub this file
+   * now uses answers this endpoint with a list.
+   */
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const user = await askFallBackAndSend()
+  answer('escalations', ANSWERED)
+
+  await user.click(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(UNKNOWN_MESSAGE)
+  expect(screen.getByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toBeEnabled()
+  expect(logged).toHaveBeenCalled()
+})
+
+it('checks the question whose button was pressed, not all of them', async () => {
+  /**
+   * Two questions with HR, one checked. A shared piece of state would
+   * put "HR has not replied yet" under both — or worse, one question's
+   * reply under the other.
+   */
+  answer('ask', FELL_BACK)
+  open()
+  const user = await ask('First unanswerable question')
+  await screen.findByText(FELL_BACK.answer)
+
+  answer('ask', { ...FELL_BACK, id: 99, answer: 'A second fallback answer.' })
+  await user.type(screen.getByLabelText('Your question'), 'Second unanswerable question')
+  await user.click(screen.getByRole('button', { name: 'Send' }))
+  await screen.findByText('A second fallback answer.')
+
+  answer('escalate', ESCALATION, 201)
+  await user.click(screen.getAllByRole('button', { name: SEND_TO_HR_LABEL })[0])
+  answer('escalate', { ...ESCALATION, id: 5, chat_log_id: 99 }, 201)
+  await user.click(screen.getByRole('button', { name: SEND_TO_HR_LABEL }))
+  await waitFor(() =>
+    expect(screen.getAllByRole('button', { name: CHECK_FOR_REPLY_LABEL })).toHaveLength(2),
+  )
+
+  answer('escalations', [OPEN_ESCALATION])
+  await user.click(screen.getAllByRole('button', { name: CHECK_FOR_REPLY_LABEL })[0])
+
+  expect(await screen.findByText(NO_REPLY_YET)).toBeInTheDocument()
+  expect(screen.getAllByText(NO_REPLY_YET)).toHaveLength(1)
+})
+
+// --- the two decisions the panel is built on, on their own --------------------
+
+it('takes a reply out of a list of escalations, keyed by the answer it is about', () => {
+  expect(repliesIn([OPEN_ESCALATION, { ...RESOLVED_ESCALATION, id: 7, chat_log_id: 55 }])).toEqual({
+    55: { state: 'replied', text: HR_ANSWER },
+  })
+})
+
+it('says nothing about an escalation nobody has replied to', () => {
+  /**
+   * "HR has not replied yet" under a turn whose button nobody pressed is
+   * a claim made out of a read the employee did not ask for, and the
+   * page's rule is that an unchecked question says nothing at all.
+   */
+  expect(repliesIn([OPEN_ESCALATION])).toEqual({})
+})
+
+it('takes the last reply when one question was sent to HR twice', () => {
+  /**
+   * The same rule the per-question check follows with `at(-1)`: two rows
+   * point at one chat log, and the one shown is the last the server
+   * listed.
+   */
+  const replies = repliesIn([
+    RESOLVED_ESCALATION,
+    { ...RESOLVED_ESCALATION, id: 8, hr_reply: 'The later reply.' },
+  ])
+
+  expect(replies[FELL_BACK.id]).toEqual({ state: 'replied', text: 'The later reply.' })
+})
+
+it('leaves an escalation out of the panel when its question is on screen', () => {
+  const listed = withHrRows([OPEN_ESCALATION], new Set([FELL_BACK.id]))
+
+  expect(listed).toEqual([])
+})
+
+it('keeps an escalation whose chat log is gone, because no turn can hold it', () => {
+  /**
+   * `chat_log_id` is nullable in the contracts' own shape. A row like
+   * that can match no turn ever, so the panel is the only place it can
+   * be seen at all.
+   */
+  const orphan = { ...RESOLVED_ESCALATION, id: 21, chat_log_id: null }
+
+  expect(withHrRows([orphan], new Set([FELL_BACK.id]))).toEqual([orphan])
+})
+
+it('does not reorder the server queue inside a group', () => {
+  /**
+   * Open first, longest wait at the top, is the server's decision - the
+   * same order the HR Inbox shows. Only the replied/unreplied split is
+   * this page's.
+   */
+  const rows = [
+    { ...OPEN_ESCALATION, id: 1, chat_log_id: 1 },
+    { ...OPEN_ESCALATION, id: 2, chat_log_id: 2 },
+    { ...OPEN_ESCALATION, id: 3, chat_log_id: 3 },
+  ]
+
+  expect(withHrRows(rows, new Set()).map((row) => row.id)).toEqual([1, 2, 3])
+})
+
+it('does not alter the list it was given', () => {
+  /** A sort in place here would reorder whatever the caller is holding. */
+  const rows = [
+    { ...OPEN_ESCALATION, id: 1, chat_log_id: 1 },
+    { ...RESOLVED_ESCALATION, id: 2, chat_log_id: 2 },
+  ]
+
+  withHrRows(rows, new Set())
+
+  expect(rows.map((row) => row.id)).toEqual([1, 2])
 })

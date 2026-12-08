@@ -20,14 +20,17 @@ want to re-measure.
 What it does not cover, and deliberately:
 
 * The pages. A browser walkthrough is a separate pass and a human one -
-  this checks the API the pages call. That includes the last piece of
-  the escalation flow: the employee reading HR's reply in the chat page
-  (E4) is ON-22's page, and the endpoint behind it is `GET
-  /api/escalations`, which section 6 exercises as both roles.
-* `GET`/`DELETE /api/documents` and `POST /api/chat/feedback`. They do
-  not exist yet (ON-16, ON-19), and a smoke test that skipped them
-  silently would read as a pass for a system that is three endpoints
-  short.
+  this checks the API the pages call. That includes the employee reading
+  HR's reply in the chat page (E4, ON-22): the page is not checked here,
+  and the endpoint behind it is `GET /api/escalations`, which section 6
+  exercises as both roles.
+
+All nine contracted endpoints exist and all nine are called here. Until
+ON-16, ON-19 and ON-21 landed, section 8 did the opposite: it asserted
+that the missing three answered 404, so that building one without
+coming back here failed loudly rather than leaving the script reporting
+a pass for a system three endpoints short. It fired every time. Section
+8 is now the positive check on those three.
 """
 
 from __future__ import annotations
@@ -769,39 +772,86 @@ def secrets_stay_out_of_the_repository() -> None:
 # --- 8. what is not built yet -------------------------------------------
 
 
-def not_built_yet(hr_token: str, employee_token: str) -> None:
-    """The endpoints that are still missing, asserted as missing.
+def the_rest_of_the_contract(hr_token: str, employee_token: str, chat_log_id: int | None) -> None:
+    """The three endpoints that used to be asserted absent here.
 
-    Three of the nine, not five: ON-21 built `GET /api/escalations` and
-    `PATCH /api/escalations/{id}`, so this section stopped claiming they
-    answer 404 - it would now fail against a working system, which is
-    exactly the drift the list exists to catch.
+    This section used to list what the alpha did not have: `GET
+    /api/documents` and `DELETE /api/documents/{id}` (ON-16) and `POST
+    /api/chat/feedback` (ON-19), each called and expected to answer 404.
+    All three are built, so the list would now fail against a working
+    system - which is the drift it existed to catch, and it caught it.
 
-    What is still absent from the escalation flow is ON-22's chat-page
-    view of HR's reply (E4). That is a page, not an endpoint, so there is
-    nothing here to call for it: it reads the same `GET /api/escalations`
-    that section 6 exercises as both roles. The line printed below says
-    so rather than leaving the omission to be inferred from a list.
+    The nine are complete, so there is nothing left to assert as absent
+    and this section checks the three positively instead.
+
+    **The delete is exercised on a document uploaded for the purpose.**
+    The old line called `DELETE /api/documents/1` and accepted 404 as
+    proof the endpoint did not exist. Now that it does, that call would
+    really delete a document - and section 0 resets the database and
+    section 3 re-uploads the handbook, so on any clean run id 1 is
+    chapter 1. It passed only because ids on a database that has been
+    reset many times have climbed past 1. Uploading a throwaway and
+    deleting that proves the same endpoint without putting the handbook
+    in the way of it.
     """
-    section("8. The endpoints the alpha does not have")
+    section("8. The rest of the contract (ON-16, ON-19)")
 
-    for method, path, token, ticket in (
-        ("GET", "/documents", hr_token, "ON-16"),
-        ("DELETE", "/documents/1", hr_token, "ON-16"),
-        ("POST", "/chat/feedback", employee_token, "ON-19"),
-    ):
-        status, _, _ = call(method, path, token=token, body={} if method != "GET" else None)
+    status, listed, _ = call("GET", "/documents", token=hr_token)
+    chapters = len(listed) if isinstance(listed, list) else 0
+    report.check(
+        f"GET /api/documents lists the knowledge base ({chapters} documents)",
+        status == 200 and isinstance(listed, list) and chapters > 0,
+        f"{status} {listed if not isinstance(listed, list) else ''}",
+    )
+
+    if chat_log_id is None:
+        report.check("POST /api/chat/feedback rates an answer", False, "no chat log to rate")
+    else:
+        status, _, _ = call(
+            "POST",
+            "/chat/feedback",
+            token=employee_token,
+            body={"chat_log_id": chat_log_id, "rating": "up"},
+        )
         report.check(
-            f"{method} /api{path} is absent, as expected ({ticket})",
-            status in (404, 405),
+            "POST /api/chat/feedback records a thumbs up", status == 200, f"got {status}"
+        )
+        status, _, _ = call(
+            "POST",
+            "/chat/feedback",
+            token=employee_token,
+            body={"chat_log_id": chat_log_id, "rating": "down"},
+        )
+        report.check(
+            "rating the same answer again changes the verdict rather than failing",
+            status == 200,
             f"got {status}",
         )
 
-    print(
-        "  not checked here: the employee's view of HR's reply in the chat page\n"
-        "  (E4, ON-22) is a page, not an endpoint. Its endpoint exists and is\n"
-        "  checked in section 6.",
-        flush=True,
+    throwaway = b"A throwaway document, uploaded so the delete has something safe to remove.\n"
+    status, created, _ = call(
+        "POST",
+        "/documents",
+        token=hr_token,
+        files=("smoke-test-throwaway.txt", throwaway, "text/plain"),
+    )
+    doomed = created.get("id") if isinstance(created, dict) else None
+    if not report.check(
+        "a throwaway document is uploaded for the delete to remove",
+        status == 201 and doomed is not None,
+        f"{status} {created}",
+    ):
+        return
+
+    status, _, _ = call("DELETE", f"/documents/{doomed}", token=hr_token)
+    report.check(f"DELETE /api/documents/{doomed} removes it", status == 204, f"got {status}")
+
+    status, after, _ = call("GET", "/documents", token=hr_token)
+    remaining = [row.get("id") for row in after] if isinstance(after, list) else []
+    report.check(
+        "the deleted document is gone and the handbook is untouched",
+        doomed not in remaining and len(remaining) == chapters,
+        f"{len(remaining)} documents left, expected {chapters}; ids {remaining}",
     )
 
 
@@ -879,7 +929,7 @@ def main() -> int:
     model_failures()
     escalation(employee_token, hr_token, chat_log_id)
     secrets_stay_out_of_the_repository()
-    not_built_yet(hr_token, employee_token)
+    the_rest_of_the_contract(hr_token, employee_token, chat_log_id)
 
     return summary()
 

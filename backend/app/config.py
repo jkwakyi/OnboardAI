@@ -146,18 +146,43 @@ class Settings(BaseSettings):
     # says the same thing as the question) down through 0.0 (nothing in
     # common) to -1.0.
     #
-    # 0.22 is measured, not guessed: it is the value that best separated
-    # the evaluation question set's twenty answerable questions from its
-    # ten unanswerable ones, over the real stack. It lets every answerable
-    # question through. It also lets six of the ten unanswerable ones
-    # through, because the two score distributions overlap - the best
-    # unanswerable question outscores the median answerable one - so a
-    # threshold alone cannot do this job. What catches the rest is the LLM
-    # Gateway dropping an answer that cites nothing it was given. All of
-    # this was measured against the *mock* embedder, which is lexical;
-    # the hosted model's distribution has never been seen, because the
-    # account has no credit. See TD-30.
-    relevance_threshold: float = 0.22
+    # 0.42 is measured, not guessed.
+    #
+    # **Measured on 7 December 2026 (ON-24), against OpenAI
+    # `text-embedding-3-small` at 1536 dimensions**, over the 8-document,
+    # 62-section synthetic handbook and the thirty-question evaluation set
+    # at revision 4.2. A threshold is only ever valid for the embedding
+    # model that produced the scores - the numbers are cosine
+    # similarities, and two models put the same pair of texts at quite
+    # different angles - so **changing EMBEDDING_MODEL makes this value
+    # stale and it has to be measured again**:
+    #
+    #     python scripts/run_evaluation.py
+    #
+    # The evidence, per question, is in docs/evaluation/results-2026-12-07.md.
+    # It replaces a value of 0.22 measured against the *mock* embedder,
+    # which is lexical rather than semantic (TD-30), when the Embedding
+    # API account had no credit.
+    #
+    # What it buys, and what it does not. At 0.42 all twenty answerable
+    # questions reach the model and five of the ten unanswerable ones are
+    # refused here. The other five get through, because the two score
+    # distributions overlap badly: five unanswerable questions score at or
+    # above the *lowest* answerable one (0.425), and the highest reaches
+    # 0.580 against an answerable median of 0.634. **No threshold
+    # separates these two sets**, and the sweep's best is 27 of 30 at
+    # 0.470-0.480 - which refuses two real questions to get there. This
+    # value is the largest that refuses none, with the nearest scores
+    # 0.409 below it and 0.425 above.
+    #
+    # So the threshold is the first of two defences and not the whole of
+    # one. The second is the LLM Gateway refusing an answer it cannot
+    # anchor to a section it supplied. On this run that second check
+    # declined four of the five unanswerable questions that got past here
+    # - and answered the fifth, EVAL-29, with a condition the handbook
+    # does not state. That is a generation defect rather than a reason to
+    # raise this number; the results document says why.
+    relevance_threshold: float = 0.42
 
     # Which origins the browser may call this API from (ON-38).
     #

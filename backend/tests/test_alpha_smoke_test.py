@@ -205,39 +205,47 @@ def _routed() -> set[tuple[str, str]]:
     }
 
 
-def test_the_absent_endpoints_are_the_ones_that_are_absent():
-    """This list is the honest half of the report. If somebody builds
-    ON-16 or ON-19 and leaves it here, the run starts asserting that a
-    working endpoint is missing and fails - which is the right way round.
+def test_every_contracted_endpoint_is_routed():
+    """All nine, and this list is now the whole contract.
 
-    ON-21's `GET /api/escalations` and `PATCH /api/escalations/{id}` were
-    on this list and are not any more: they are built, and section 8 of
-    the script no longer claims otherwise.
+    The Interface Contracts define exactly nine endpoints. Until ON-16,
+    ON-19 and ON-21 they did not all exist, and this module carried the
+    other half of this check - a list of the ones that were absent, so
+    that building one without updating section 8 of the script failed
+    loudly rather than leaving the script asserting a working endpoint
+    was missing. It did its job three times: for the two escalation
+    endpoints, and then for all three of these.
+
+    There is nothing left to be absent, so the negative list is gone and
+    this is what remains. If an endpoint is removed or its path changes,
+    this fails and names it.
     """
     routed = _routed()
 
     for method, path in (
+        ("POST", "/api/auth/login"),
+        ("POST", "/api/documents"),
         ("GET", "/api/documents"),
         ("DELETE", "/api/documents/{}"),
+        ("POST", "/api/chat/ask"),
         ("POST", "/api/chat/feedback"),
+        ("POST", "/api/escalations"),
+        ("GET", "/api/escalations"),
+        ("PATCH", "/api/escalations/{}"),
     ):
-        assert (method, path) not in routed, (
-            f"{method} {path} now exists - update section 8 of the smoke test"
-        )
+        assert (method, path) in routed, f"{method} {path} is in the contracts and is not routed"
 
 
-def test_the_escalation_endpoints_the_inbox_needs_are_routed():
-    """The other half of the same tripwire.
+def test_there_is_no_tenth_endpoint():
+    """The contracts fix nine. A tenth is a design change, not a commit.
 
-    Section 8 stopped calling these absent because ON-21 built them. If
-    either one is removed or moved, the script's section 8 is wrong in
-    the other direction - it would stop checking an endpoint that is
-    missing again - and this is what says so.
+    This is the direction the old absent-list cannot catch: it is cheap to
+    add a route nobody agreed to, and the contracts are the source of
+    truth for what this API offers.
     """
-    routed = _routed()
-
-    assert ("GET", "/api/escalations") in routed
-    assert ("PATCH", "/api/escalations/{}") in routed
+    assert len(_routed()) == 9, (
+        f"expected the nine contracted endpoints, found {len(_routed())}: {sorted(_routed())}"
+    )
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,16 @@ before any of this runs.
 `ask` is steps 1 to 9: the question arrives (step 1), Auth Check has
 already run (step 2), the QA Controller takes it from there (steps 3 to
 8), and the chat is saved through the Logging Service (step 9) before the
-answer goes back. Feedback is the Feedback epic.
+answer goes back.
+
+`feedback` is ON-19: "thumbs up or thumbs down on an answer, logged for
+manual review". It goes through the Logging Service too, because that is
+the component the contracts put between this API and the `feedback`
+table - "called by the Chat API for feedback". A rating is never read
+back by anything in this system; the contracts' check table says
+"logged for manual review, not used for automatic retraining", and
+nothing here or downstream of here may let a vote reach retrieval, the
+prompt or the relevance threshold.
 
 The one rule this endpoint exists to keep
 -----------------------------------------
@@ -25,6 +34,10 @@ A question that is not a question (422), a token that is not valid (401),
 and the Main Database refusing to record the chat (500). None of those is
 the AI path. The last one is the arguable case and the reasoning is in
 `ask` itself.
+
+Rating somebody else's answer is an error too (404), and that is not the
+AI path either: the rule about never showing the employee an error is
+about the model, not about a request for a row that is not theirs.
 
 What the request is holding while it waits
 ------------------------------------------
@@ -48,7 +61,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.auth_check import current_claims
-from app.db.models import User
+from app.db.models import RATINGS, User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
 from app.services.llm import get_provider
@@ -60,6 +73,12 @@ from app.services.llm.gateway import (
 )
 from app.services.llm.provider import LLMProvider
 from app.services.logs import citation_rows, save_chat
+
+# From the module rather than the package, as the Escalations API does for
+# the same reason: `app.services.logs` re-exports ON-47's two names, and
+# adding ON-19's to that list means editing a file this ticket does not
+# own. It is the same objects either way.
+from app.services.logs.chat import NoSuchAnswer, UnknownRating, save_feedback
 from app.services.qa import QAController
 
 logger = logging.getLogger(__name__)
@@ -272,3 +291,119 @@ def ask(
         citations=[CitationResponse(**row) for row in citation_rows(answer.citations)],
         fallback=answer.fallback,
     )
+
+
+class FeedbackRequest(BaseModel):
+    """A thumbs up or a thumbs down on one answer (ON-19).
+
+    Two fields: which answer, and which way. The person is not one of
+    them - that comes from the token, so there is no way to file a verdict
+    under somebody else's name and no way for a caller to forget not to.
+    """
+
+    chat_log_id: int = Field(
+        gt=0,
+        description="The id from POST /api/chat/ask of the answer being rated.",
+    )
+    rating: str = Field(
+        # Documentation, not a check. The Logging Service refuses a third
+        # value - see `UnknownRating` - and a validator here would be a
+        # second refusal of the same thing, which is the redundancy
+        # `AskRequest` above describes at length: with both in place,
+        # deleting either leaves every test passing and the one that
+        # matters can go missing unnoticed. Fault injection proved exactly
+        # that here before this comment replaced the validator.
+        #
+        # The list is read from the model's own tuple rather than written
+        # out, so the documented values and the column's own constraint
+        # cannot drift apart.
+        json_schema_extra={"enum": list(RATINGS)},
+        description="`up` or `down`.",
+    )
+
+
+class FeedbackResponse(BaseModel):
+    """What was recorded, and against which answer.
+
+    No `id`. The row's id identifies a verdict whose only reader is a
+    person running a report, and the Chat Page has no use for it: the
+    thumb it draws as pressed is the one it just sent, for the chat log it
+    sent it against. A field served because it exists is a field somebody
+    writes code against.
+    """
+
+    chat_log_id: int
+    rating: str
+
+
+@router.post(
+    "/feedback",
+    response_model=FeedbackResponse,
+    summary="Rate an answer thumbs up or thumbs down",
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"description": "No token, or the account is gone."},
+        status.HTTP_404_NOT_FOUND: {"description": "No such answer, or it is not yours."},
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {"description": "That is not a rating."},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"description": "The rating could not be saved."},
+    },
+)
+def feedback(
+    body: FeedbackRequest,
+    session: Annotated[Session, Depends(get_session)],
+    claims: Annotated[TokenClaims, Depends(current_claims)],
+) -> FeedbackResponse:
+    """Save one person's verdict on one answer, for manual review (ON-19).
+
+    200 rather than 201, both the first time and afterwards. "One verdict
+    per person per answer; sending it again changes it" means a second
+    rating creates nothing, so a 201 every time would claim a row was
+    created when one was updated - and answering 201 once and 200
+    thereafter would make the Chat Page's "did that save?" depend on
+    whether anybody had voted before.
+
+    Nothing here is a training signal. See the module docstring: the
+    contracts log feedback for manual review and explicitly not for
+    automatic retraining, so a later change that lets a rating reach
+    retrieval, the prompt or the relevance threshold is a change to what
+    this table is for rather than a refactor of it.
+    """
+    # The token says who this is; the table says whether they still exist.
+    # A token outlives the account it names (TD-19), and `feedback` has a
+    # foreign key to `users` that would fail far less legibly than this.
+    rater = session.get(User, claims.user_id)
+    if rater is None:
+        logger.warning("token for user %s names an account that is gone", claims.user_id)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account no longer exists.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        saved = save_feedback(
+            session,
+            user_id=rater.id,
+            chat_log_id=body.chat_log_id,
+            rating=body.rating,
+        )
+        session.commit()
+    except NoSuchAnswer as missing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(missing)) from missing
+    except UnknownRating as wrong:
+        # The only thing that refuses a third value before the database
+        # does, so this is the live path rather than a safety net: the
+        # column's check constraint would refuse it too, but as an
+        # integrity error at flush time, which a caller reads as "the
+        # server broke" rather than "that is not a rating".
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(wrong)
+        ) from wrong
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("could not save feedback from user %s", rater.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The rating could not be saved. Please try again.",
+        ) from None
+
+    return FeedbackResponse(chat_log_id=saved.chat_log_id, rating=saved.rating)

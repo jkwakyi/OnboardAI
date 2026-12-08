@@ -548,14 +548,22 @@ def test_the_threshold_comes_from_configuration(monkeypatch):
 def test_the_shipped_threshold_is_the_measured_one():
     """The literal, so a rename cannot move it.
 
-    0.22 is what best separated the evaluation set's answerable questions
-    from its unanswerable ones against the mock embedder. It is
-    provisional by ON-46's own wording and provider-specific by nature -
-    see TD-30.
+    0.42, measured 7 December 2026 against OpenAI `text-embedding-3-small`
+    at 1536 dimensions over the thirty-question evaluation set (ON-24).
+    The reasoning and the per-question scores are in
+    `docs/evaluation/results-2026-12-07.md`.
+
+    It replaced 0.22, which had been measured against the *mock* embedder
+    because the Embedding API account had no credit at the time (TD-30).
+    That number was not merely from the wrong provider: against the real
+    embedder the lowest score any of the thirty questions produced was
+    0.325, so 0.22 refused nothing at all and every unanswerable question
+    reached the model. A threshold is provider-specific by nature, and
+    this is what that costs when the provider changes.
     """
     get_settings.cache_clear()
     try:
-        assert get_settings().relevance_threshold == 0.22
+        assert get_settings().relevance_threshold == 0.42
     finally:
         get_settings.cache_clear()
 

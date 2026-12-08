@@ -1,13 +1,14 @@
 /**
- * The Chat API, as the Chat Page calls it (ON-48).
+ * The Chat API, as the Chat Page calls it (ON-48, ON-19).
  *
  * The contracts give this page two endpoints: `POST /api/chat/ask` and
- * `POST /api/chat/feedback`. Only `ask` is here, because only `ask`
- * exists on the server — feedback is the Feedback epic. A client function
- * for an endpoint that answers 404 is worse than no function: it looks
- * callable.
+ * `POST /api/chat/feedback`. Both are here now — ON-19 built the second
+ * one, and until it did there was deliberately no client function for
+ * it, because a function for an endpoint that answers 404 is worse than
+ * no function: it looks callable.
  *
- * The shapes below are the backend's `AskResponse` and nothing more.
+ * The shapes below are the backend's `AskResponse` and
+ * `FeedbackResponse`, and nothing more.
  */
 import type { ApiClient } from './client'
 
@@ -68,6 +69,52 @@ export function askQuestion(
   return client.request<ChatAnswer>('/chat/ask', {
     method: 'POST',
     body: { question },
+    signal: options.signal,
+  })
+}
+
+/**
+ * The two verdicts there are (ON-19).
+ *
+ * The backend's `RATINGS`, and a check constraint on the column refuses
+ * a third, so a union type here means a typo is a compile error rather
+ * than a 422 somebody meets at runtime.
+ */
+export type Rating = 'up' | 'down'
+
+/** What was recorded, and against which answer. */
+export interface SavedRating {
+  chat_log_id: number
+  rating: Rating
+}
+
+/**
+ * Rate an answer thumbs up or thumbs down.
+ *
+ * `chatLogId` is the `id` from `POST /api/chat/ask`. Sending a rating
+ * again changes it: the server keeps one verdict per person per answer,
+ * so pressing the other thumb is a correction rather than a second vote,
+ * and pressing the same one twice is not an error.
+ *
+ * **The rating is logged for manual review and never used for automatic
+ * retraining.** The contracts say so, and nothing on the server reads
+ * the table back. Nothing here should start sending a rating anywhere
+ * else either — a vote that reached retrieval or the prompt would make
+ * the answers depend on who had voted on them.
+ *
+ * Rejects if the server refuses it: an answer that is not this person's
+ * is a 404, and a rating that is not one of the two is a 422. The page
+ * must not show a vote as recorded when one of those came back.
+ */
+export function rateAnswer(
+  client: ApiClient,
+  chatLogId: number,
+  rating: Rating,
+  options: { signal?: AbortSignal } = {},
+): Promise<SavedRating> {
+  return client.request<SavedRating>('/chat/feedback', {
+    method: 'POST',
+    body: { chat_log_id: chatLogId, rating },
     signal: options.signal,
   })
 }

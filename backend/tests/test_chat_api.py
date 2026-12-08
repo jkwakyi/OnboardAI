@@ -1,4 +1,4 @@
-"""POST /api/chat/ask (ON-47, steps 1 to 9).
+"""POST /api/chat/ask (ON-47, steps 1 to 9) and POST /api/chat/feedback (ON-19).
 
 The endpoint through a real HTTP client, against a throwaway database and
 a fake Vector Database. The role rule belongs to Auth Check and is tested
@@ -18,7 +18,9 @@ is the endpoint's own two promises:
 
 from __future__ import annotations
 
+import ast
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,8 +28,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session
 
+import app as app_package
 from app.api.auth_check import BEARER
-from app.db.models import ChatLog, Document, Section, User
+from app.db.models import ChatLog, Document, Feedback, Section, User
 from app.db.session import get_session
 from app.main import create_app
 from app.services.auth import ensure_account, issue_token
@@ -36,6 +39,7 @@ from app.services.llm.gateway import HR_FALLBACK_MESSAGE, MAX_QUESTION_CHARACTER
 from app.services.llm.provider import LLMError, LLMProvider
 
 ASK = "/api/chat/ask"
+FEEDBACK = "/api/chat/feedback"
 
 NORTH = [0.0, 1.0]
 EAST = [1.0, 0.0]
@@ -692,3 +696,283 @@ def test_a_failed_recording_does_not_leave_half_a_chat(
     # endpoint left rather than what this test is still breaking.
     monkeypatch.undo()
     assert db_session.scalars(select(ChatLog)).all() == []
+
+
+# --- POST /api/chat/feedback (ON-19) -------------------------------------
+#
+# "Thumbs up or thumbs down on an answer, logged for manual review." The
+# acceptance criteria are that the Chat Page can rate an answer and that
+# the rating is saved in the Main Database with the chat it belongs to, so
+# these go through the endpoint and then read the table.
+
+
+def rate(api, accounts, chat_log_id, rating="up", role="employee"):
+    return api.post(
+        FEEDBACK,
+        json={"chat_log_id": chat_log_id, "rating": rating},
+        headers=headers_for(accounts, role),
+    )
+
+
+@pytest.fixture
+def answered(api, accounts, handbook, aimed_at_north):
+    """One answer on the board, asked by the employee, as its saved id."""
+    return ask(api, accounts).json()["id"]
+
+
+def test_an_answer_can_be_rated_up(api, accounts, db_session, answered):
+    response = rate(api, accounts, answered, "up")
+
+    assert response.status_code == 200
+    saved = db_session.scalars(select(Feedback)).one()
+    assert saved.chat_log_id == answered
+    assert saved.user_id == accounts["employee"].id
+    assert saved.rating == "up"
+
+
+def test_an_answer_can_be_rated_down(api, accounts, db_session, answered):
+    """Both directions through the endpoint.
+
+    An endpoint that stored "up" whatever it was sent would pass the test
+    above, and a thumbs-down that was recorded as approval is the one
+    wrong answer this table cannot afford.
+    """
+    assert rate(api, accounts, answered, "down").status_code == 200
+
+    assert db_session.scalars(select(Feedback)).one().rating == "down"
+
+
+def test_the_rating_survives_the_end_of_the_request(api, accounts, db_session, answered):
+    """Committed, not merely flushed.
+
+    The tests share one session with the endpoint, so a flushed row is
+    visible to them whether or not anything committed - which is how a
+    missing commit passes every other test here. The rollback is the only
+    thing that tells the two apart.
+    """
+    rate(api, accounts, answered, "up")
+
+    db_session.rollback()
+
+    assert db_session.scalars(select(Feedback)).one().rating == "up"
+
+
+def test_the_response_says_what_was_recorded(api, accounts, answered):
+    body = rate(api, accounts, answered, "down").json()
+
+    assert body == {"chat_log_id": answered, "rating": "down"}
+
+
+def test_changing_the_vote_changes_the_one_row(api, accounts, db_session, answered):
+    """`one_rating_per_user`: "sending it again changes it".
+
+    Two rows would be two votes from one person; a refusal would leave
+    the page showing a verdict the employee has disowned.
+    """
+    assert rate(api, accounts, answered, "up").status_code == 200
+    assert rate(api, accounts, answered, "down").status_code == 200
+
+    assert db_session.scalars(select(Feedback)).one().rating == "down"
+
+
+def test_the_same_vote_twice_is_not_an_error(api, accounts, db_session, answered):
+    """The unique constraint refuses a second INSERT rather than updating,
+    so an endpoint that only handled a *changed* rating would answer 500
+    to an employee pressing the thumb they had already pressed."""
+    assert rate(api, accounts, answered, "up").status_code == 200
+    assert rate(api, accounts, answered, "up").status_code == 200
+
+    assert db_session.scalars(select(Feedback)).one().rating == "up"
+
+
+def test_an_employee_cannot_rate_somebody_elses_answer(api, accounts, db_session, answered):
+    """Two users, through the endpoint. Auth Check guards routes, not rows.
+
+    The answer belongs to the employee; the HR administrator has a token
+    that reaches this endpoint - the contracts put both roles on the Chat
+    Page - and still may not vote on a conversation that is not theirs.
+    """
+    response = rate(api, accounts, answered, "up", role="hr_administrator")
+
+    assert response.status_code == 404
+    assert db_session.scalars(select(Feedback)).all() == []
+
+
+def test_an_hr_administrator_can_rate_their_own_answer(api, accounts, db_session, handbook):
+    """The rule is whose answer it is, not which role asked."""
+    asked = ask(api, accounts, role="hr_administrator").json()["id"]
+
+    assert rate(api, accounts, asked, "up", role="hr_administrator").status_code == 200
+
+    saved = db_session.scalars(select(Feedback)).one()
+    assert saved.user_id == accounts["hr_administrator"].id
+    assert accounts["hr_administrator"].id != 1, "the fixture stopped making this meaningful"
+
+
+def test_a_fallback_can_be_rated_too(api, accounts, db_session, handbook, monkeypatch):
+    """A fallback is a saved answer, and whether it was the right call is
+    exactly the kind of thing manual review wants to know."""
+    monkeypatch.setattr(
+        "app.services.retrieval.service.embed_question",
+        lambda question, provider=None, settings=None: [-1.0, 0.0],
+    )
+    fell_back = ask(api, accounts, question="What is the weather?")
+    assert fell_back.json()["fallback"] is True
+
+    assert rate(api, accounts, fell_back.json()["id"], "down").status_code == 200
+
+    assert db_session.scalars(select(Feedback)).one().rating == "down"
+
+
+def test_rating_an_answer_that_does_not_exist_is_a_404(api, accounts, answered):
+    assert rate(api, accounts, answered + 1000).status_code == 404
+
+
+def test_a_missing_answer_and_a_colleagues_answer_read_identically(api, accounts, answered):
+    """Telling the two apart is telling somebody which ids are real."""
+    not_yours = rate(api, accounts, answered, role="hr_administrator")
+    missing = rate(api, accounts, answered + 1000, role="hr_administrator")
+
+    assert not_yours.status_code == missing.status_code == 404
+    assert not_yours.json()["detail"] == missing.json()["detail"]
+
+
+def test_a_rating_that_is_not_a_thumb_is_refused(api, accounts, db_session, answered):
+    response = rate(api, accounts, answered, "sideways")
+
+    assert response.status_code == 422
+    assert db_session.scalars(select(Feedback)).all() == []
+
+
+def test_a_rating_of_nothing_is_refused(api, accounts, answered):
+    response = api.post(FEEDBACK, json={"chat_log_id": answered}, headers=headers_for(accounts))
+
+    assert response.status_code == 422
+
+
+def test_a_rating_without_an_answer_is_refused(api, accounts, answered):
+    response = api.post(FEEDBACK, json={"rating": "up"}, headers=headers_for(accounts))
+
+    assert response.status_code == 422
+
+
+def test_a_chat_log_id_of_zero_is_refused(api, accounts):
+    """There is no row 0, and `gt=0` says so before the lookup."""
+    response = api.post(
+        FEEDBACK, json={"chat_log_id": 0, "rating": "up"}, headers=headers_for(accounts)
+    )
+
+    assert response.status_code == 422
+
+
+def test_the_feedback_endpoint_is_behind_auth_check(api, accounts, answered):
+    assert api.post(FEEDBACK, json={"chat_log_id": answered, "rating": "up"}).status_code == 401
+
+
+def test_a_token_for_an_account_that_is_gone_cannot_rate(api, accounts, db_session, answered):
+    """A token outlives the account it names (TD-19), and `feedback` has a
+    foreign key to `users` that would fail far less legibly."""
+    headers = headers_for(accounts)
+    # The chat log is the employee's, so it goes with them.
+    db_session.query(ChatLog).delete()
+    db_session.delete(accounts["employee"])
+    db_session.commit()
+
+    response = api.post(FEEDBACK, json={"chat_log_id": answered, "rating": "up"}, headers=headers)
+
+    assert response.status_code == 401
+
+
+def test_nothing_is_saved_when_the_rating_cannot_be_recorded(
+    api, accounts, db_session, answered, monkeypatch
+):
+    """A database failure is a 500, and leaves no half-written verdict.
+
+    The row is added and then the commit fails, which is the real shape:
+    patching `save_feedback` to raise would fail before anything was in
+    the session, so there would be nothing to roll back and the endpoint
+    would look correct with the rollback deleted.
+    """
+    real_commit = db_session.commit
+
+    def explode():
+        if any(isinstance(held, Feedback) for held in db_session):
+            raise OperationalError("COMMIT", {}, Exception("the database went away"))
+        real_commit()
+
+    monkeypatch.setattr(db_session, "commit", explode)
+
+    response = rate(api, accounts, answered, "up")
+
+    assert response.status_code == 500
+    assert "could not be saved" in response.json()["detail"]
+    # The real commit back, so what is left is what the endpoint left.
+    monkeypatch.undo()
+    assert db_session.scalars(select(Feedback)).all() == []
+
+
+def test_rating_an_answer_does_not_change_the_answer(api, accounts, db_session, answered):
+    """The verdict is a row beside the chat log, not an edit to it.
+
+    Somebody reading the table for manual review is reading the answer the
+    employee actually saw; a rating that touched the chat log would make
+    the two disagree with nothing saying why.
+    """
+    before = db_session.get(ChatLog, answered)
+    assert before is not None
+    was = (before.question, before.answer, before.citations, before.fallback)
+
+    rate(api, accounts, answered, "down")
+
+    after = db_session.get(ChatLog, answered)
+    assert after is not None
+    assert (after.question, after.answer, after.citations, after.fallback) == was
+
+
+def test_no_part_of_the_ai_path_reads_the_feedback_table(api, accounts):
+    """ "Logged for manual review, not used for automatic retraining."
+
+    The contracts' own check table says it, and the thing that would
+    break it is somebody letting a vote reach the relevance threshold,
+    the ranking or the prompt - which would make an answer depend on who
+    had voted on it, with nothing recording that it had changed.
+
+    There is no behaviour to assert against, because the correct
+    behaviour is an absence. So this reads the source of the three
+    components that build an answer and fails if any of them *names*
+    feedback - an import of the model or the Logging Service's writer, or
+    a `.feedback` off a chat log. A comment saying the rule is kept is
+    not the rule being kept.
+
+    Names rather than text: the QA Controller's docstring quotes the
+    contracts' own line about the Logging Service being "called by the
+    Chat API for feedback", and a substring search over the file calls
+    that a violation. Parsing is what tells prose about the rule apart
+    from code that breaks it.
+    """
+    root = Path(app_package.__file__).parent
+    ai_path = [
+        root / "services" / "qa" / "controller.py",
+        root / "services" / "retrieval" / "service.py",
+        root / "services" / "llm" / "gateway.py",
+    ]
+
+    for module in ai_path:
+        assert module.is_file(), f"{module} moved; this test is no longer reading anything"
+        tree = ast.parse(module.read_text(encoding="utf-8"), filename=str(module))
+        named: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                named.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                named.add(node.attr)
+            elif isinstance(node, ast.ImportFrom):
+                named.update(alias.name for alias in node.names)
+                named.add(node.module or "")
+            elif isinstance(node, ast.Import):
+                named.update(alias.name for alias in node.names)
+
+        reaching = sorted(name for name in named if "feedback" in name.lower())
+        assert reaching == [], (
+            f"{module.name} names {reaching}: a rating must not reach the AI path"
+        )
