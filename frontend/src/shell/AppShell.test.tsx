@@ -7,12 +7,13 @@
  *
  * **`fetch` is stubbed here even though no test in this file asserts
  * anything about a request.** The shell's job is to put pages on screen,
- * and two of those pages read a list the moment they mount: the HR Inbox
- * reads `GET /api/escalations` (ON-21) and the Admin Upload Page reads
- * `GET /api/documents` (ON-16). Unstubbed, those go to whatever is
- * listening on 127.0.0.1:8000, so the file would be partly about what
- * happens to be running on this machine. That is reason enough for the
- * stub, and it is the only claim made for it here.
+ * and three of those pages read a list the moment they mount: the HR
+ * Inbox reads `GET /api/escalations` (ON-21), the Admin Upload Page reads
+ * `GET /api/documents` (ON-16), and the dashboard home reads both
+ * (ON-66). Unstubbed, those go to whatever is listening on
+ * 127.0.0.1:8000, so the file would be partly about what happens to be
+ * running on this machine. That is reason enough for the stub, and it is
+ * the only claim made for it here.
  *
  * **It is not why this file used to flake, and the difference cost a
  * review round.** An earlier version of this comment said the cause was
@@ -127,7 +128,9 @@ describe('the keyboard', () => {
     renderApp({ path: '/chat', token: HR_TOKEN })
 
     const reached: string[] = []
-    for (let press = 0; press < 6; press += 1) {
+    // Seven, not six: the skip link, the quick action, the four rail
+    // links an HR administrator has since ON-66 added Home, and Sign out.
+    for (let press = 0; press < 7; press += 1) {
       await userEvent.tab()
       const focused = document.activeElement
       if (focused !== null && focused.textContent !== null) {
@@ -136,6 +139,7 @@ describe('the keyboard', () => {
     }
 
     expect(reached).toContain('Upload a document')
+    expect(reached).toContain('Home')
     expect(reached).toContain('Documents')
     expect(reached).toContain('HR Inbox')
     expect(reached).toContain('Chat')
@@ -148,7 +152,7 @@ describe('the keyboard', () => {
       'aria-current',
       'page',
     )
-    for (const title of ['HR Inbox', 'Chat']) {
+    for (const title of ['Home', 'HR Inbox', 'Chat']) {
       expect(screen.getByRole('link', { name: title })).not.toHaveAttribute('aria-current')
     }
 
@@ -181,6 +185,17 @@ describe('navigating', () => {
     // the click resolves. See the note in "marks the active link".
     expect(
       await screen.findByRole('heading', { level: 1, name: 'HR Inbox' }),
+    ).toBeInTheDocument()
+  })
+
+  it('follows the Home link to the dashboard', async () => {
+    renderApp({ path: '/chat', token: HR_TOKEN })
+
+    await userEvent.click(screen.getByRole('link', { name: 'Home' }))
+
+    // `findBy`, like every other assertion after a click in this file.
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Home' }),
     ).toBeInTheDocument()
   })
 

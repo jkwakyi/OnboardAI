@@ -47,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.auth_check import HR, current_claims
+from app.api.auth_check import HR, MAX_ROW_ID, current_claims
 from app.db.models import Escalation, User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
@@ -72,6 +72,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/escalations", tags=["escalations"])
 
+# The longest reply HR may send. A product limit, not a database one: the
+# column is `Text` and has none, which is how this field came to accept a
+# 2 MB reply. See `EscalationReply.hr_reply` for why this number.
+MAX_HR_REPLY_CHARACTERS = 10_000
+
 
 class EscalationRequest(BaseModel):
     """Which answer is being sent to HR.
@@ -83,6 +88,9 @@ class EscalationRequest(BaseModel):
 
     chat_log_id: int = Field(
         gt=0,
+        # Bounded above as well as below: an id larger than a row id can be
+        # names nothing. See `MAX_ROW_ID`.
+        le=MAX_ROW_ID,
         description="The id from POST /api/chat/ask of the fallback answer being escalated.",
     )
 
@@ -166,6 +174,18 @@ class EscalationReply(BaseModel):
         # at length: the validator below already refuses an empty string,
         # and the redundant guard is what hides the loss of the one that
         # catches a reply of three spaces.
+        #
+        # `max_length`, though, because without one this field was
+        # unbounded: a 2 MB reply was accepted and stored whole, measured
+        # on 7 December 2026. The number is the longest reply the HR Inbox
+        # should let anybody write, not a database limit - `hr_reply` is a
+        # `Text` column and has none. Ten thousand characters is around
+        # fifteen hundred words, far more than any reply to one question
+        # needs, and five times what an employee may write in a question
+        # (`MAX_QUESTION_CHARACTERS`, 2000). It is declared here rather
+        # than only on the textarea so the server does not depend on the
+        # page to enforce it.
+        max_length=MAX_HR_REPLY_CHARACTERS,
         description="What HR wants the employee to read. Resolves the escalation.",
     )
 
@@ -299,7 +319,7 @@ def reply_to_escalation(
     claims: Annotated[TokenClaims, Depends(current_claims)],
     escalation_id: Annotated[
         int,
-        Path(alias="id", gt=0, description="The escalation being answered."),
+        Path(alias="id", gt=0, le=MAX_ROW_ID, description="The escalation being answered."),
     ],
 ) -> EscalationDetail:
     """Answer one escalation and close it (E3).

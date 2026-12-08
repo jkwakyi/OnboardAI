@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.api import documents as documents_api
-from app.api.auth_check import BEARER
+from app.api.auth_check import BEARER, MAX_ROW_ID
 from app.config import REPO_ROOT, get_settings
 from app.db.models import Document, Section, User
 from app.db.session import get_session
@@ -942,6 +942,114 @@ def test_an_id_that_is_not_a_number_is_a_422(api, accounts):
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "document_id",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-2, id="negative"),
+        pytest.param("1.5", id="a fraction"),
+        pytest.param(MAX_ROW_ID + 1, id="larger than a row id can be"),
+        pytest.param(2**63, id="larger than the driver can bind"),
+    ],
+)
+def test_an_id_that_could_not_name_a_document_is_a_422(api, accounts, db_session, document_id):
+    """Refused by the path parameter, before anything is deleted.
+
+    Zero and the negative are what `gt=0` is for. The last two are what
+    `MAX_ROW_ID` is for; `test_chat_api.py` has what each of them did
+    before the bound existed, which was not the same thing - one was a 404
+    and the other a 500 out of the SQLite driver.
+    """
+    saved = upload(api, accounts, TXT_BYTES, name="benefits.txt", kind="text/plain").json()
+
+    response = api.delete(
+        f"{DOCUMENTS}/{document_id}", headers=headers_for(accounts, "hr_administrator")
+    )
+
+    assert response.status_code == 422, response.text
+    assert db_session.get(Document, saved["id"]) is not None
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {"files": {"document": ("handbook.txt", io.BytesIO(TXT_BYTES), "text/plain")}},
+            id="the wrong form field",
+        ),
+        pytest.param({"json": {"filename": "handbook.txt"}}, id="a JSON body"),
+        pytest.param({"data": {"file": "handbook.txt"}}, id="the name instead of the file"),
+    ],
+)
+def test_an_upload_that_carries_no_file_names_the_field_it_wanted(api, accounts, request_kwargs):
+    """ "A PDF or TXT document in" - as multipart, under `file`.
+
+    All three of these are a client that thinks it uploaded something.
+    The 422 has to say which field was missing or the Admin Upload Page
+    has nothing to show for it, so the `loc` is asserted rather than just
+    the status.
+
+    What is asserted is that the `loc` *names the field*, not one exact
+    shape, because the shape legitimately differs: a body with no `file`
+    part at all reports `["body", "file"]`, while a body with a `file`
+    part that is not a file reports `["body", "file", 0]` - an index into
+    the field. Both name it, which is what the page needs.
+
+    The index is the price of refusing a body that carries two documents.
+    Declared as a single `UploadFile`, Starlette hands the endpoint the
+    *last* part of a two-part body and the upload answered 201 naming it,
+    so somebody who selected two documents was told one upload succeeded
+    and never learned the other was discarded. Declaring a list is what
+    makes that countable. Silently keeping one of two documents is the
+    worse of the two, so the index stays.
+
+    `startswith` on a prefix, not `in`: a `loc` of `["body", "something"]`
+    would satisfy "mentions file" nowhere, but a looser check like
+    `"file" in str(loc)` would also pass for a field called `profile`.
+    """
+    response = api.post(
+        DOCUMENTS, headers=headers_for(accounts, "hr_administrator"), **request_kwargs
+    )
+
+    assert response.status_code == 422, response.text
+    locations = [problem["loc"] for problem in response.json()["detail"]]
+    assert locations, "a 422 with no detail tells the page nothing"
+    for location in locations:
+        assert list(location[:2]) == ["body", "file"], location
+
+
+def test_an_upload_carrying_two_documents_is_refused_rather_than_half_kept(
+    api, accounts, db_session
+):
+    """Two parts named `file` used to answer 201, naming the second.
+
+    Measured on 7 December 2026: taken as a single `UploadFile`, Starlette
+    hands the endpoint the last part, so the first document was discarded
+    and the caller was told the upload had succeeded. An HR administrator
+    who selected two chapters got one, with nothing on screen to say so -
+    and a knowledge base missing a chapter answers questions about it with
+    the HR fallback, which looks like the assistant not knowing rather
+    than like a failed upload.
+    """
+    before = db_session.query(Document).count()
+
+    response = api.post(
+        DOCUMENTS,
+        headers=headers_for(accounts, "hr_administrator"),
+        files=[
+            ("file", ("first.txt", io.BytesIO(b"The first document.\n"), "text/plain")),
+            ("file", ("second.txt", io.BytesIO(b"The second document.\n"), "text/plain")),
+        ],
+    )
+
+    assert response.status_code == 422, response.text
+    assert "one document per request" in response.json()["detail"].lower()
+    assert "2" in response.json()["detail"]
+    # Neither was stored: a refusal that kept one would be the same defect
+    # with a different status code.
+    assert db_session.query(Document).count() == before
 
 
 def test_an_employee_cannot_delete_a_document(api, accounts, db_session, collection):

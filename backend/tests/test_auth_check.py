@@ -307,6 +307,49 @@ def test_logging_in_still_needs_no_token(auth_env, db_session):
     assert "token" in response.json()
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        pytest.param(f"{BEARER} not.a.token", id="a token that does not verify"),
+        pytest.param(f"{BEARER} ", id="the scheme with nothing after it"),
+        pytest.param("Basic dXNlcjpwYXNz", id="the wrong scheme"),
+    ],
+)
+def test_a_stale_token_in_the_header_does_not_stop_somebody_logging_in(
+    auth_env, db_session, header
+):
+    """The public endpoint is public whatever is in the Authorization header.
+
+    This is the end of an expired session, which is the one moment the
+    login page is used by somebody who is already holding a token: the API
+    Client sends the token it has with every request (the contracts say
+    so), and the token it has is the one that just stopped working. If
+    Auth Check read the header before checking whether the endpoint needs
+    one, that caller could not log in at all - a 401 on the only endpoint
+    that could have fixed it, and the way out would be clearing browser
+    storage by hand.
+    """
+    ensure_account(
+        db_session,
+        email="employee@onboardai.example",
+        full_name="Alex Rivera",
+        role="employee",
+        password="a development password",
+    )
+    app = create_app()
+    app.dependency_overrides[get_session] = lambda: db_session
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/auth/login",
+            json={"email": "employee@onboardai.example", "password": "a development password"},
+            headers={"Authorization": header},
+        )
+
+    assert response.status_code == 200
+    assert "token" in response.json()
+
+
 def test_the_token_the_login_hands_out_opens_the_door(auth_env, db_session):
     """End to end across ON-36, ON-37 and ON-14: log in, then use it."""
     ensure_account(

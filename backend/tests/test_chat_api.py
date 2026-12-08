@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -29,13 +30,18 @@ from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session
 
 import app as app_package
-from app.api.auth_check import BEARER
+from app.api import chat as chat_api
+from app.api.auth_check import BEARER, MAX_ROW_ID
 from app.db.models import ChatLog, Document, Feedback, Section, User
 from app.db.session import get_session
 from app.main import create_app
 from app.services.auth import ensure_account, issue_token
 from app.services.llm import PROVIDERS
-from app.services.llm.gateway import HR_FALLBACK_MESSAGE, MAX_QUESTION_CHARACTERS
+from app.services.llm.gateway import (
+    HR_FALLBACK_MESSAGE,
+    MAX_QUESTION_CHARACTERS,
+    TIMEOUT_SECONDS,
+)
 from app.services.llm.provider import LLMError, LLMProvider
 
 ASK = "/api/chat/ask"
@@ -72,6 +78,42 @@ class ScriptedLLM(LLMProvider):
         )
 
 
+class BlockingLLM(LLMProvider):
+    """A provider that does not answer until the test lets it (ON-25).
+
+    How the 20-second timeout is reached without waiting 20 seconds. The
+    provider really blocks, on a real thread, so the Gateway's own
+    `_generate_within_timeout` runs for real - what the test shortens is
+    the limit, not the mechanism.
+
+    `returned` is the assertion that matters: it is still False while this
+    is blocked, so a test can say the endpoint answered *without* this
+    provider having finished. An endpoint that quietly waited for the
+    provider anyway would have `returned` True by the time it replied.
+    """
+
+    entered = threading.Event()
+    release = threading.Event()
+    returned = False
+
+    # Long enough that nothing in a passing test reaches it, short enough
+    # that a blocked thread cannot outlive the suite by much. The fixture
+    # releases it; this is the floor if something goes wrong.
+    GIVE_UP_SECONDS = 5.0
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.entered = threading.Event()
+        cls.release = threading.Event()
+        cls.returned = False
+
+    def generate(self, prompt: str) -> str:
+        type(self).entered.set()
+        type(self).release.wait(timeout=type(self).GIVE_UP_SECONDS)
+        type(self).returned = True
+        return '{"answer": "Twenty days.", "citations": [{"section_id": 1}]}'
+
+
 class ConnectionWatchingLLM(ScriptedLLM):
     """Answers as `ScriptedLLM` does, and records what was still held.
 
@@ -101,6 +143,41 @@ def scripted(monkeypatch):
     return ScriptedLLM
 
 
+def gives_up_after(seconds: float) -> type[chat_api._ReleasesTheConnection]:
+    """The endpoint's own Gateway, with the contractual limit shortened.
+
+    The contracts fix 20 seconds and a test cannot wait it out, so this
+    replaces the class the endpoint builds with one that passes the
+    override the Gateway's constructor already carries for exactly this
+    purpose. Everything else about the Gateway is the real thing, and
+    `test_the_endpoints_gateway_keeps_the_contractual_twenty_seconds`
+    asserts separately that the shipped value is still 20.
+    """
+
+    class GivesUpQuickly(chat_api._ReleasesTheConnection):
+        def __init__(self, provider, session):
+            super().__init__(provider, session)
+            self.timeout_seconds = seconds
+
+    return GivesUpQuickly
+
+
+@pytest.fixture
+def times_out(monkeypatch, request):
+    """A provider that will not answer, in front of a Gateway that gives up.
+
+    Returns `BlockingLLM` so a test can read whether it was entered and
+    whether it had finished. The release is in a finalizer rather than
+    after a yield so it runs even when the test fails: a thread left
+    blocked would hold the fake provider past the end of the test.
+    """
+    BlockingLLM.reset()
+    request.addfinalizer(lambda: BlockingLLM.release.set())
+    monkeypatch.setitem(PROVIDERS, "mock", BlockingLLM)
+    monkeypatch.setattr(chat_api, "_ReleasesTheConnection", gives_up_after(0.2))
+    return BlockingLLM
+
+
 @pytest.fixture
 def watching(monkeypatch, db_session, scripted):
     """`scripted`, but watching the request's session as it answers."""
@@ -121,6 +198,24 @@ def accounts(auth_env, db_session):
             db_session, email=email, full_name=name, role=role, password="a development password"
         )
     return {user.role: user for user in db_session.scalars(select(User)).all()}
+
+
+@pytest.fixture
+def colleague(auth_env, db_session, accounts):
+    """A second employee, for the rules that are about rows rather than roles.
+
+    Deliberately not in `accounts`, which is keyed by role and would
+    silently replace the first employee with this one - every test in this
+    file reads it, so the one that noticed would be far from the cause.
+    """
+    ensure_account(
+        db_session,
+        email="colleague@onboardai.example",
+        full_name="Sam Okafor",
+        role="employee",
+        password="a development password",
+    )
+    return db_session.scalars(select(User).where(User.email == "colleague@onboardai.example")).one()
 
 
 @pytest.fixture
@@ -188,10 +283,13 @@ def api(auth_env, db_session, accounts, collection, scripted, monkeypatch):
     yield TestClient(app)
 
 
+def token_for(user: User) -> str:
+    """A token for one account, for the cases where two accounts share a role."""
+    return issue_token(user.id, email=user.email, full_name=user.full_name, role=user.role)
+
+
 def headers_for(accounts, role: str = "employee") -> dict[str, str]:
-    user = accounts[role]
-    token = issue_token(user.id, email=user.email, full_name=user.full_name, role=user.role)
-    return {"Authorization": f"{BEARER} {token}"}
+    return {"Authorization": f"{BEARER} {token_for(accounts[role])}"}
 
 
 def ask(api, accounts, question="How much holiday do I get?", role="employee"):
@@ -298,27 +396,6 @@ def test_the_saved_citations_are_the_ones_the_gateway_accepted(
     assert saved.citations == [
         {"section_id": handbook[0].id, "heading": "Holiday", "document": "handbook.pdf"}
     ]
-
-
-def test_a_fallback_is_saved_too(api, accounts, db_session, handbook, monkeypatch):
-    """ON-24 counts the fallback rate off this table.
-
-    A fallback that was not written is a fallback that did not happen as
-    far as any report is concerned, which flatters the number in the one
-    direction nobody would check.
-    """
-    monkeypatch.setattr(
-        "app.services.retrieval.service.embed_question",
-        lambda question, provider=None, settings=None: [-1.0, 0.0],
-    )
-
-    response = ask(api, accounts, question="What is the weather?")
-
-    saved = db_session.scalars(select(ChatLog)).one()
-    assert saved.fallback is True
-    assert saved.answer == HR_FALLBACK_MESSAGE
-    assert saved.citations == []
-    assert response.json()["id"] == saved.id
 
 
 def test_the_id_that_comes_back_is_a_row_that_exists(
@@ -501,7 +578,15 @@ def test_the_model_is_asked_the_question_either_way(
 # --- the AI path never produces an error status --------------------------
 
 
-def test_no_good_match_is_a_200_with_fallback_true(api, accounts, handbook, monkeypatch):
+def test_no_good_match_is_a_200_with_fallback_true(api, accounts, handbook, monkeypatch, scripted):
+    """And the LLM is not asked at all.
+
+    "Below the relevance threshold, the QA Controller skips the LLM and
+    returns fallback: true" - the contracts say *skips*, so an endpoint
+    that asked the model anyway and threw the answer away would be a
+    different design with the same response body. `prompts` is the only
+    thing that can tell the two apart from out here.
+    """
     monkeypatch.setattr(
         "app.services.retrieval.service.embed_question",
         lambda question, provider=None, settings=None: [-1.0, 0.0],
@@ -514,28 +599,142 @@ def test_no_good_match_is_a_200_with_fallback_true(api, accounts, handbook, monk
     assert body["fallback"] is True
     assert body["answer"] == HR_FALLBACK_MESSAGE
     assert body["citations"] == []
+    assert scripted.prompts == []
 
 
-def test_a_provider_error_is_a_200_with_fallback_true(
-    api, accounts, handbook, aimed_at_north, scripted
-):
+def _below_the_threshold(monkeypatch, scripted):
+    monkeypatch.setattr(
+        "app.services.retrieval.service.embed_question",
+        lambda question, provider=None, settings=None: [-1.0, 0.0],
+    )
+
+
+def _the_provider_errors(monkeypatch, scripted):
     scripted.failure = LLMError("the provider is down")
 
-    response = ask(api, accounts)
 
-    assert response.status_code == 200
-    assert response.json()["fallback"] is True
-
-
-def test_output_that_is_not_json_is_a_200_with_fallback_true(
-    api, accounts, handbook, aimed_at_north, scripted
-):
+def _the_output_is_not_json(monkeypatch, scripted):
     scripted.output = "I am afraid I cannot do that."
 
+
+def _the_model_never_answers(monkeypatch, scripted):
+    BlockingLLM.reset()
+    monkeypatch.setitem(PROVIDERS, "mock", BlockingLLM)
+    monkeypatch.setattr(chat_api, "_ReleasesTheConnection", gives_up_after(0.2))
+
+
+@pytest.mark.parametrize(
+    ("aim", "asks_the_model"),
+    [
+        pytest.param(_below_the_threshold, False, id="below the relevance threshold"),
+        pytest.param(_the_model_never_answers, True, id="the LLM times out"),
+        pytest.param(_the_provider_errors, True, id="the provider returns an error"),
+        pytest.param(_the_output_is_not_json, True, id="the output fails the JSON check"),
+    ],
+)
+def test_every_condition_the_contracts_name_is_the_same_fallback_and_is_logged(
+    api,
+    accounts,
+    db_session,
+    handbook,
+    aimed_at_north,
+    scripted,
+    monkeypatch,
+    request,
+    aim,
+    asks_the_model,
+):
+    """The four rows of the contracts' own error table, through the endpoint.
+
+    "A failure in the AI path returns the HR fallback instead of an error,
+    so employees never see an invented policy": below the relevance
+    threshold, a timeout, a provider error, and output that fails the JSON
+    check. `test_llm_gateway.py` checks the three the Gateway decides at
+    the Gateway; this is what the browser receives, which is a different
+    question - the endpoint could receive a fallback and still answer 500,
+    lose the citations rule, or forget to write the log.
+
+    All four of the same five things, in one table rather than four
+    near-copies, because every one of them is "the employee sees the same
+    thing whatever went wrong":
+
+    * 200, never an error status;
+    * `fallback: true`;
+    * the HR message, identical in all four, so nothing about which
+      failure happened reaches the page;
+    * no citations - an answer that cites nothing is not an answer;
+    * **a chat log, saved, marked as a fallback.** ON-24 counts the
+      fallback rate off that table, and a fallback that was never written
+      is a fallback that did not happen as far as any report is concerned
+      - which flatters the number in the one direction nobody checks.
+
+    `asks_the_model` guards the table against a case that passes
+    vacuously: three of these four have to reach the provider to be the
+    condition they claim, and a test that silently stopped reaching it
+    would go on passing because the below-threshold fallback is
+    indistinguishable from out here.
+    """
+    # Before `aim`, because `BlockingLLM` keeps its state on the class: a
+    # row that did not reset it would read "the model was asked" from
+    # whichever earlier test blocked it.
+    BlockingLLM.reset()
+    request.addfinalizer(lambda: BlockingLLM.release.set())
+    aim(monkeypatch, scripted)
+
+    response = ask(api, accounts)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["fallback"] is True
+    assert body["answer"] == HR_FALLBACK_MESSAGE
+    assert body["citations"] == []
+
+    saved = db_session.scalars(select(ChatLog)).one()
+    assert saved.id == body["id"]
+    assert saved.fallback is True
+    assert saved.answer == HR_FALLBACK_MESSAGE
+    assert saved.citations == []
+
+    asked = bool(scripted.prompts) or BlockingLLM.entered.is_set()
+    assert asked is asks_the_model
+
+
+def test_a_timeout_does_not_wait_for_the_provider(
+    api, accounts, db_session, handbook, aimed_at_north, times_out
+):
+    """The limit is the point: the employee stops waiting.
+
+    The table above says a timeout produces the fallback. It cannot say
+    that the fallback came back *before* the provider did, and a Gateway
+    that joined the thread it had given up on would satisfy every
+    assertion in it while making the 20 seconds mean nothing - which has
+    happened here once already, and is why the Gateway uses a bare daemon
+    thread rather than a pool (see `_generate_within_timeout`).
+
+    So: the provider was entered, the response arrived, and the provider
+    still has not returned.
+    """
     response = ask(api, accounts)
 
     assert response.status_code == 200
     assert response.json()["fallback"] is True
+    assert times_out.entered.is_set(), "the model was never asked, so nothing timed out"
+    assert times_out.returned is False, "the endpoint waited for the provider after all"
+
+
+def test_the_endpoints_gateway_keeps_the_contractual_twenty_seconds(db_session, scripted):
+    """The endpoint builds its own Gateway, so the 20 seconds is only the
+    contracts' 20 seconds if this one passes no override.
+
+    `test_llm_gateway.py` asserts the shipped default; nothing asserted
+    that the wrapper the Chat API actually uses inherits it, and a
+    `timeout_seconds=120` added here to make a slow local model work would
+    be a different design that no test would mention.
+    """
+    gateway = chat_api._ReleasesTheConnection(scripted(), db_session)
+
+    assert gateway.timeout_seconds == TIMEOUT_SECONDS
+    assert TIMEOUT_SECONDS == 20.0
 
 
 def test_an_answer_citing_nothing_it_was_given_is_a_200_with_fallback_true(
@@ -565,14 +764,20 @@ def test_an_embedding_failure_is_a_200_with_fallback_true(api, accounts, handboo
 
 
 def test_an_empty_vector_database_is_a_200_with_fallback_true(
-    api, accounts, aimed_at_north, scripted
+    api, accounts, db_session, aimed_at_north, scripted
 ):
-    """Nothing uploaded yet, which is the state of a fresh deployment."""
+    """Nothing uploaded yet, which is the state of a fresh deployment.
+
+    The fifth condition, and the Gateway treats it separately: with
+    nothing retrieved there is no best score to compare with the
+    threshold, so the model is not asked and the question is still logged.
+    """
     response = ask(api, accounts)
 
     assert response.status_code == 200
     assert response.json()["fallback"] is True
     assert scripted.prompts == []
+    assert db_session.scalars(select(ChatLog)).one().fallback is True
 
 
 def test_a_fallback_never_leaks_why_it_happened(api, accounts, handbook, aimed_at_north, scripted):
@@ -619,6 +824,59 @@ def test_a_question_exactly_at_the_limit_is_accepted(api, accounts, handbook, ai
     )
 
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="no question at all"),
+        pytest.param({"question": None}, id="null"),
+        pytest.param({"question": 42}, id="a number"),
+        pytest.param({"question": ["How much holiday?"]}, id="a list"),
+        pytest.param({"question": {"text": "How much holiday?"}}, id="an object"),
+        pytest.param({"query": "How much holiday?"}, id="the wrong field name"),
+    ],
+)
+def test_a_body_that_is_not_a_question_is_refused(api, accounts, db_session, body):
+    """ "Request validation: the FastAPI layer validates requests."
+
+    None of these reaches retrieval, the Embedding API or the model, and
+    none of them writes a chat log - which is the half worth asserting,
+    because a malformed request that still cost an embedding call and a
+    row would be a 422 with a bill attached.
+    """
+    response = api.post(ASK, json=body, headers=headers_for(accounts))
+
+    assert response.status_code == 422, response.text
+    assert db_session.scalars(select(ChatLog)).all() == []
+
+
+def test_a_field_the_request_does_not_define_is_ignored_not_honoured(
+    api, accounts, handbook, monkeypatch
+):
+    """A caller cannot send `fallback: false` and be told its question was
+    answered.
+
+    The question is below the threshold, so the honest answer is the
+    fallback. The extra field is ignored - `AskRequest` does not forbid
+    extras, unlike the login body, because there is nothing here a client
+    could set that the server reads - and what comes back is the server's
+    own verdict either way.
+    """
+    monkeypatch.setattr(
+        "app.services.retrieval.service.embed_question",
+        lambda question, provider=None, settings=None: [-1.0, 0.0],
+    )
+
+    response = api.post(
+        ASK,
+        json={"question": "What is the weather?", "fallback": False, "citations": [{"a": 1}]},
+        headers=headers_for(accounts),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["fallback"] is True
+    assert response.json()["citations"] == []
 
 
 def test_the_endpoint_is_behind_auth_check(api):
@@ -798,6 +1056,43 @@ def test_an_employee_cannot_rate_somebody_elses_answer(api, accounts, db_session
     assert db_session.scalars(select(Feedback)).all() == []
 
 
+def test_a_colleague_on_the_same_role_cannot_rate_it_either(
+    api, accounts, colleague, db_session, answered
+):
+    """The sharper version of the test above: another *employee*.
+
+    An HR administrator being refused could be the role rule doing it -
+    it is not, the contracts put both roles on this endpoint, but a reader
+    cannot tell from the status code. A second employee has exactly the
+    same rights as the first, so the only thing that can refuse them is
+    the endpoint filtering on who the chat log belongs to.
+
+    Two users and two answers, because one of each cannot tell a correct
+    filter from no filter: with only the colleague's vote on the board, an
+    endpoint that ignored the owner entirely would store a row and this
+    test would have to read it to notice.
+    """
+    headers = {"Authorization": f"{BEARER} {token_for(colleague)}"}
+    theirs = api.post(ASK, json={"question": "Is my probation over?"}, headers=headers)
+    assert theirs.status_code == 200
+
+    response = api.post(FEEDBACK, json={"chat_log_id": answered, "rating": "down"}, headers=headers)
+
+    assert response.status_code == 404
+    # Their own answer is theirs to rate, so the refusal above is about
+    # whose row it is rather than about this account.
+    assert (
+        api.post(
+            FEEDBACK, json={"chat_log_id": theirs.json()["id"], "rating": "down"}, headers=headers
+        ).status_code
+        == 200
+    )
+    votes = db_session.scalars(select(Feedback)).all()
+    assert [(vote.user_id, vote.chat_log_id) for vote in votes] == [
+        (colleague.id, theirs.json()["id"])
+    ]
+
+
 def test_an_hr_administrator_can_rate_their_own_answer(api, accounts, db_session, handbook):
     """The rule is whose answer it is, not which role asked."""
     asked = ask(api, accounts, role="hr_administrator").json()["id"]
@@ -863,6 +1158,74 @@ def test_a_chat_log_id_of_zero_is_refused(api, accounts):
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "chat_log_id",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(1.5, id="a fraction"),
+        pytest.param("the first one", id="words"),
+        pytest.param(None, id="null"),
+        pytest.param(MAX_ROW_ID + 1, id="larger than a row id can be"),
+        pytest.param(2**63, id="larger than the driver can bind"),
+    ],
+)
+def test_an_id_that_could_not_name_a_row_is_refused(api, accounts, db_session, chat_log_id):
+    """Each of these is refused by the model, before the database is asked.
+
+    The last two are why `MAX_ROW_ID` exists, and they were not the same
+    failure - measured on 7 December 2026, with the bound taken off:
+
+    * `MAX_ROW_ID + 1` was a plain 404 on both databases. A row id is a
+      four-byte `Integer` column, so that number names nothing; the only
+      cost was answering "no such answer" where "that is not an id" is
+      what is true.
+    * `2**63` reached no handler at all. SQLite raised `OverflowError:
+      Python int too large to convert to SQLite INTEGER` from inside the
+      driver, and an `OverflowError` is not a `SQLAlchemyError`, so
+      nothing caught it: a 500 from a running server, and an exception
+      straight out of `TestClient`. PostgreSQL 16 answered 404 for the
+      same request, which is why the suite was the only place this was
+      visible.
+    """
+    response = api.post(
+        FEEDBACK, json={"chat_log_id": chat_log_id, "rating": "up"}, headers=headers_for(accounts)
+    )
+
+    assert response.status_code == 422, response.text
+    assert db_session.scalars(select(Feedback)).all() == []
+
+
+def test_the_thumbs_are_spelled_exactly(api, accounts, db_session, answered):
+    """ "up", not "UP". The column's own constraint is spelled in lower
+    case and the Logging Service compares against it, so accepting the
+    other would store a value the database refuses - a 500 where a 422
+    belongs."""
+    response = rate(api, accounts, answered, "UP")
+
+    assert response.status_code == 422
+    assert db_session.scalars(select(Feedback)).all() == []
+
+
+def test_an_id_sent_as_a_string_of_digits_is_read_as_the_number(
+    api, accounts, db_session, answered
+):
+    """FastAPI's default, kept deliberately rather than tightened.
+
+    pydantic reads `"3"` into an `int` field, so a client that puts an id
+    in a string still rates the answer it meant. The value is used as an
+    integer either way and the bounds above still apply to it, so there is
+    nothing a stricter field would protect - and refusing it would break a
+    caller for a difference that makes none. Written down because that is
+    a decision, not an accident.
+    """
+    response = api.post(
+        FEEDBACK, json={"chat_log_id": str(answered), "rating": "up"}, headers=headers_for(accounts)
+    )
+
+    assert response.status_code == 200
+    assert db_session.scalars(select(Feedback)).one().chat_log_id == answered
 
 
 def test_the_feedback_endpoint_is_behind_auth_check(api, accounts, answered):

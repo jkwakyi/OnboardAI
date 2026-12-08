@@ -66,6 +66,9 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-47](#td-47--no-threshold-separates-the-evaluation-set) | No threshold separates the evaluation set | AI Chatbot Module | Open |
 | [TD-48](#td-48--the-evaluation-cannot-be-re-run-by-ci) | The evaluation cannot be re-run by CI | Testing | Accepted |
 | [TD-49](#td-49--the-feedback-upsert-has-only-run-against-sqlite) | The feedback upsert has only run against SQLite | Storage | Open |
+| [TD-50](#td-50--an-escalation-row-is-shape-checked-in-the-page-not-in-the-api-client) | An escalation row is shape-checked in the page, not in the API client | Frontend | Open |
+| [TD-51](#td-51--the-row-id-bound-sits-in-auth-check-rather-than-beside-its-columns) | The row id bound sits in Auth Check rather than beside its columns | Backend API | Accepted |
+| [TD-52](#td-52--one-refused-request-draws-an-error-in-every-tile-it-feeds) | One refused request draws an error in every tile it feeds | Frontend | Accepted |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -1815,3 +1818,95 @@ endpoint, so there is one implementation to check rather than one per
 caller. Closing it is a case in the existing opt-in integration set, which
 already has Postgres available when it runs — perhaps fifteen lines, and it
 belongs with the next thing that touches `backend/tests/test_connections.py`.
+
+---
+
+### TD-50 — An escalation row is shape-checked in the page, not in the API client
+
+**Taken:** 7 December 2026, in ON-66 · **Status:** Open · **Ticket:** ON-66
+
+**What.** `frontend/src/api/documents.ts` validates every field of every
+row it returns, so a 200 carrying something that is not a list of
+documents becomes a readable failure rather than a crash. `listEscalations`
+does no such check, and its declared return type makes every caller trust
+it. The dashboard therefore validates escalation rows itself, in
+`DashboardPage.tsx` — a second copy of a pattern that already exists one
+layer down, protecting one page.
+
+**Why.** `api/escalations.ts` was not in ON-66's lane, and the page needed
+the guard immediately: the same class of defect — an unexpected shape
+reaching `.map` and blanking a page that has no error boundary — had been
+found on the Documents page the day before. Writing the check where it was
+needed was the available move.
+
+**Impact.** Narrow now, wider later. The dashboard and the HR Inbox both
+read escalations, and only the dashboard is guarded, so the Inbox would
+still throw on a malformed body. And a second caller of `listEscalations`
+has no reason to suspect it needs its own check, because the type says it
+does not.
+
+**Mitigation.** Move the check into `api/escalations.ts` beside the one in
+`api/documents.ts`, which also lets the page drop its copy and import
+`UnreadableListError` from where that error is actually raised rather than
+from the documents module (see the note in ON-66's own decisions). It is
+the kind of change that is five minutes while somebody is in that file and
+an afternoon once there are four callers.
+
+---
+
+### TD-51 — The row id bound sits in Auth Check rather than beside its columns
+
+**Taken:** 7 December 2026, in ON-25 · **Status:** Accepted · **Ticket:** ON-25
+
+**What.** `MAX_ROW_ID = 2**31 - 1` is declared in `backend/app/api/auth_check.py`
+and imported by the chat, documents and escalations endpoints, which use it
+to refuse an id that no four-byte `Integer` primary key could ever hold. It
+is not an Auth Check rule and nothing in that module reads it. Its subject
+is the `id` columns in `app/db/models.py`.
+
+**Why.** ON-25 did not own `models.py`, and `auth_check.py` is the one
+module under `app/api` that all three endpoint modules already import
+from — so it was the only place the constant could be shared without
+reaching outside the lane. The alternative was three copies.
+
+**Impact.** Cosmetic, and misleading only by position: a reader asking why
+an id is bounded looks at the model first and finds nothing. The constant
+carries a comment that says where it belongs and why it is not there,
+including the measurement behind the number — above a signed 64-bit integer
+SQLite raises `OverflowError` from inside the driver, which reaches no
+handler and becomes a 500 with a traceback, so the bound turns that into
+the 422 that is true of a four-byte id on either database.
+
+**Mitigation.** It is recorded rather than moved on purpose. Moving it
+touches five files for no change in behaviour, and the comment already puts
+the explanation in front of anybody who finds it. The occasion to move it
+is the next change that opens `models.py` for its own reasons.
+
+---
+
+### TD-52 — One refused request draws an error in every tile it feeds
+
+**Taken:** 7 December 2026, in ON-66 · **Status:** Accepted · **Ticket:** ON-66
+
+**What.** On the dashboard each tile has its own loading, empty and error
+state, which is what ON-66 asks for. One source feeds several tiles — the
+escalation list feeds three of HR's — so a single refused request draws
+three identical error cards with three "Try again" buttons.
+
+**Why.** The ticket is explicit that "a tile whose data source fails shows
+an error state without breaking the page", and tiles are what it names. One
+error per *source* would have been fewer buttons but a different thing from
+what was asked, and it would also mean a tile with no state of its own,
+which is how a stale number gets shown next to a failed one.
+
+**Impact.** Cosmetic and only on a failure. Three buttons that do the same
+thing is noise at the moment somebody most wants a single clear action, and
+pressing one re-reads the source behind all three, so the other two
+resolve themselves.
+
+**Mitigation.** Each error card sits in its own named region, so the page
+is still navigable and a screen reader reads three distinct tiles rather
+than one ambiguous blob. If it reads badly in front of a real person, the
+fix is a per-source error that still leaves each tile in its own error
+state — a layout change rather than a behaviour one. It is worth looking at
+during ON-67, which is the pass that puts eyes on every page.

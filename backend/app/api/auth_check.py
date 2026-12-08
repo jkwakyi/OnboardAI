@@ -42,6 +42,33 @@ logger = logging.getLogger(__name__)
 EMPLOYEE = "employee"
 HR = "hr_administrator"
 
+# The largest value a row id can take in the Main Database: every `id` and
+# every foreign key to one is an `Integer` column (`app/db/models.py`),
+# which PostgreSQL stores in four bytes. An id above this names no row that
+# could ever exist, so the endpoints that take one declare it as an upper
+# bound and answer 422 rather than asking the database.
+#
+# What happens without it, measured on 7 December 2026, in two bands:
+#
+# * above this number but inside the driver's range, both databases answer
+#   404. Honest enough, and the only cost is that "no such row" is said
+#   where "that is not a row id" is what is true.
+# * above a signed 64-bit integer, they disagree. PostgreSQL 16 compares
+#   `integer = numeric` and still answers 404; SQLite - which the whole
+#   test suite runs on - raises `OverflowError: Python int too large to
+#   convert to SQLite INTEGER` from inside the driver, which is not a
+#   `SQLAlchemyError` and so reaches no handler: a 500 and a traceback for
+#   a caller who sent one large number.
+#
+# The bound makes every one of those a 422, which is the answer that is
+# true of a four-byte id on either database.
+#
+# This constant's home is `app/db/models.py`, beside the columns it is read
+# from; ON-25 does not own that file, so it sits in the one module under
+# `app/api` that every endpoint module already imports from. It is not an
+# Auth Check rule and nothing here reads it.
+MAX_ROW_ID = 2**31 - 1
+
 # Every role there is. Spelled from the model rather than written out, so a
 # role added to the system cannot be silently missing from the one place
 # that decides who gets in.
@@ -220,6 +247,7 @@ __all__ = [
     "HR",
     "HR_ONLY",
     "INVALID_TOKEN",
+    "MAX_ROW_ID",
     "MISSING_TOKEN",
     "NO_RULE",
     "PUBLIC",

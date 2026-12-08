@@ -1,0 +1,92 @@
+/*
+ * The dashboard home (ON-66).
+ *
+ * Tokens only - every value here is a variable from ON-63, and
+ * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
+ * That is also why the tile row is a ratio rather than a breakpoint: a
+ * `minmax()` in rem, or a media query in px, would be a measurement
+ * written into a shipped stylesheet.
+ */
+
+.dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+/*
+ * The row of tiles.
+ *
+ * `auto-fit` with a percentage floor gives at most four columns and
+ * collapses the tracks nothing is in, so two tiles share the row and
+ * three divide it - without this stylesheet knowing how many tiles
+ * either role has.
+ */
+.dashboard__tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(25%, 1fr));
+  gap: var(--space-4);
+}
+
+/* A grid item's default minimum is its content, which is what makes a
+   long caption push the row wider than the page instead of wrapping. */
+.dashboard__tile {
+  min-width: 0;
+}
+
+.dashboard__queue {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.dashboard__ask {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  align-items: flex-start;
+}
+
+.dashboard__text {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: var(--line-height-body);
+}
+
+/*
+ * The link out to the chat.
+ *
+ * Drawn like a secondary button and still an anchor, so it keeps a
+ * link's own behaviour - middle-click, open in a new tab, and the word
+ * "link" in a screen reader - while matching the controls beside it. The
+ * measurements are the control tokens the Button uses, so the two cannot
+ * drift apart.
+ */
+.dashboard__link {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+  height: var(--control-height-md);
+  padding-inline: var(--space-4);
+  border: var(--border-width) solid var(--accent);
+  border-radius: var(--radius-input);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  line-height: var(--line-height-tight);
+  text-decoration: none;
+  transition: background-color var(--transition), border-color var(--transition);
+}
+
+.dashboard__link:hover {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.dashboard__link-icon {
+  flex: none;
+  width: var(--icon-size-md);
+  height: var(--icon-size-md);
+}

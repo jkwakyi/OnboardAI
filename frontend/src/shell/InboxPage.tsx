@@ -14,11 +14,17 @@
  * loading, empty, list, replying, resolving, error and retry.
  *
  * **One escalation is one Card, and the Card is exported.** The
- * dashboard home story (ON-66) shows escalations too, and a card
- * reimplemented there would be a second answer to "what does an
- * escalation look like" - the one that stops matching this page the
- * first time either changes. `EscalationCard` renders read-only when it
- * is given no `reply`, which is what that page needs.
+ * dashboard home (ON-66) shows escalations too, and a card reimplemented
+ * there would be a second answer to "what does an escalation look like" -
+ * the one that stops matching this page the first time either changes.
+ *
+ * **So is the replying.** ON-66's ticket asks for the Resolve action on
+ * those cards, not a read-only copy of them, so the drafts and the PATCH
+ * live in `useReplies` and both pages call it. Duplicating that was the
+ * larger risk of the two: the card is what somebody looks at, and the
+ * hook is what decides whether the reply an employee is waiting for was
+ * actually saved. `EscalationCard` still renders read-only when it is
+ * given no `reply`.
  *
  * **Nothing is shown as done before the server says so.** The reply is
  * sent, and only the escalation the server sends back replaces the row.
@@ -130,8 +136,8 @@ export const BLANK_DRAFT: Draft = { text: '', sending: false }
  * Everything a card needs to be replied to.
  *
  * One optional prop rather than three, so "this card can be answered"
- * is a single thing a caller either passes or does not. ON-66's
- * dashboard passes nothing and gets the same card, read-only.
+ * is a single thing a caller either passes or does not. A caller that
+ * passes nothing gets the same card, read-only.
  */
 export interface ReplyBox {
   draft: Draft
@@ -237,12 +243,122 @@ function ReplyForm({
   )
 }
 
-export default function InboxPage() {
+/**
+ * What a page needs to let HR answer the escalations it is showing.
+ *
+ * `boxFor` is the whole of it: hand it a row and it gives back that
+ * row's reply box, or nothing when the row cannot be answered. A caller
+ * does not have to know that the drafts are held per escalation, or that
+ * `onResolve` is synchronous, or which of the two is the PATCH.
+ */
+export interface Replies {
+  /** This row's reply box, or undefined when it is not open. */
+  boxFor: (escalation: EscalationDetail) => ReplyBox | undefined
+  /** The last thing that happened, for a screen reader. */
+  announcement: string
+}
+
+/**
+ * Replying to escalations: the drafts, the PATCH, and what to say about
+ * it (E3).
+ *
+ * Here rather than inside `InboxPage` because the dashboard home
+ * (ON-66) resolves escalations from its own list of cards, and this is
+ * the half that decides whether an employee's reply was saved. Two
+ * copies of it would eventually differ in which one is optimistic.
+ *
+ * `onReplied` is called with the escalation **as the server now reports
+ * it**, so the caller replaces its own row rather than guessing what
+ * changed. Pass a stable callback: it is a dependency of the send, and
+ * an inline one rebuilds the reply boxes on every render.
+ */
+export function useReplies(
+  onReplied: (answered: EscalationDetail) => void,
+): Replies {
   const { api } = useSession()
-  const [state, setState] = useState<InboxState>({ phase: 'loading' })
   const [drafts, setDrafts] = useState<Record<number, Draft>>({})
   /** The last thing that happened, for a screen reader. */
   const [announcement, setAnnouncement] = useState('')
+
+  const edit = useCallback((id: number, text: string): void => {
+    // `sending` is carried over rather than reset. Writing the whole
+    // draft back as `{ text, sending: false }` meant one keystroke while
+    // a reply was in flight un-busied the Resolve button, and a second
+    // press sent a second PATCH - the race the button's own comment
+    // claims is impossible. An edit changes the text and nothing else.
+    setDrafts((current) => ({
+      ...current,
+      [id]: { ...(current[id] ?? BLANK_DRAFT), text },
+    }))
+  }, [])
+
+  const send = useCallback(
+    async (escalation: EscalationDetail, reply: string): Promise<void> => {
+      const text = reply.trim()
+      if (text === '') return
+
+      setDrafts((current) => ({ ...current, [escalation.id]: { text: reply, sending: true } }))
+
+      try {
+        const answered = await replyToEscalation(api, escalation.id, text)
+        // The server's row replaces the caller's, rather than our own
+        // guess at what it now says: the status, the reply and the
+        // resolved time all come from the response.
+        onReplied(answered)
+        setDrafts((current) => {
+          const next = { ...current }
+          delete next[escalation.id]
+          return next
+        })
+        setAnnouncement(`Reply sent to ${answered.employee.full_name}.`)
+      } catch (failure) {
+        if (failure instanceof ApiError || failure instanceof NetworkError) {
+          // The typed reply is kept. A 409 means somebody else answered
+          // first and a reload is the way out, but losing what was
+          // written is not the way to say so.
+          setDrafts((current) => ({
+            ...current,
+            [escalation.id]: { text: reply, sending: false, error: failure.message },
+          }))
+          return
+        }
+        throw failure
+      }
+    },
+    [api, onReplied],
+  )
+
+  /**
+   * `send` with its promise dropped on purpose.
+   *
+   * A card's `onResolve` is a click handler, and nothing waits on it: the
+   * whole of what the page shows while the reply is in flight comes from
+   * `draft.sending`. Keeping the handler synchronous is what stops a
+   * caller - the dashboard home included - having to know that.
+   */
+  const resolve = useCallback(
+    (escalation: EscalationDetail, reply: string): void => {
+      void send(escalation, reply)
+    },
+    [send],
+  )
+
+  const boxFor = useCallback(
+    (escalation: EscalationDetail): ReplyBox | undefined =>
+      // Only an open escalation gets one. A resolved one has HR's reply
+      // in it already, and a second reply is a 409 from the server.
+      escalation.status === OPEN
+        ? { draft: drafts[escalation.id] ?? BLANK_DRAFT, onType: edit, onResolve: resolve }
+        : undefined,
+    [drafts, edit, resolve],
+  )
+
+  return { boxFor, announcement }
+}
+
+export default function InboxPage() {
+  const { api } = useSession()
+  const [state, setState] = useState<InboxState>({ phase: 'loading' })
 
   const load = useCallback(
     async (signal?: AbortSignal): Promise<void> => {
@@ -271,77 +387,21 @@ export default function InboxPage() {
     }
   }, [load])
 
-  const edit = useCallback((id: number, text: string): void => {
-    // `sending` is carried over rather than reset. Writing the whole
-    // draft back as `{ text, sending: false }` meant one keystroke while
-    // a reply was in flight un-busied the Resolve button, and a second
-    // press sent a second PATCH - the race the button's own comment
-    // claims is impossible. An edit changes the text and nothing else.
-    setDrafts((current) => ({
-      ...current,
-      [id]: { ...(current[id] ?? BLANK_DRAFT), text },
-    }))
+  /** The answered row, as the server reports it, back into the list. */
+  const replaceRow = useCallback((answered: EscalationDetail): void => {
+    setState((current) =>
+      current.phase === 'ready'
+        ? {
+            phase: 'ready',
+            escalations: current.escalations.map((row) =>
+              row.id === answered.id ? answered : row,
+            ),
+          }
+        : current,
+    )
   }, [])
 
-  const send = useCallback(
-    async (escalation: EscalationDetail, reply: string): Promise<void> => {
-      const text = reply.trim()
-      if (text === '') return
-
-      setDrafts((current) => ({ ...current, [escalation.id]: { text: reply, sending: true } }))
-
-      try {
-        const answered = await replyToEscalation(api, escalation.id, text)
-        // The server's row replaces ours, rather than our own guess at
-        // what it now says: the status, the reply and the resolved time
-        // all come from the response.
-        setState((current) =>
-          current.phase === 'ready'
-            ? {
-                phase: 'ready',
-                escalations: current.escalations.map((row) =>
-                  row.id === answered.id ? answered : row,
-                ),
-              }
-            : current,
-        )
-        setDrafts((current) => {
-          const next = { ...current }
-          delete next[escalation.id]
-          return next
-        })
-        setAnnouncement(`Reply sent to ${answered.employee.full_name}.`)
-      } catch (failure) {
-        if (failure instanceof ApiError || failure instanceof NetworkError) {
-          // The typed reply is kept. A 409 means somebody else answered
-          // first and a reload is the way out, but losing what was
-          // written is not the way to say so.
-          setDrafts((current) => ({
-            ...current,
-            [escalation.id]: { text: reply, sending: false, error: failure.message },
-          }))
-          return
-        }
-        throw failure
-      }
-    },
-    [api],
-  )
-
-  /**
-   * `send` with its promise dropped on purpose.
-   *
-   * A card's `onResolve` is a click handler, and nothing waits on it: the
-   * whole of what the page shows while the reply is in flight comes from
-   * `draft.sending`. Keeping the handler synchronous is what stops a
-   * caller - ON-66's dashboard included - having to know that.
-   */
-  const resolve = useCallback(
-    (escalation: EscalationDetail, reply: string): void => {
-      void send(escalation, reply)
-    },
-    [send],
-  )
+  const { boxFor, announcement } = useReplies(replaceRow)
 
   if (state.phase === 'loading') {
     return (
@@ -388,15 +448,7 @@ export default function InboxPage() {
       )}
 
       {state.escalations.map((row) => (
-        <EscalationCard
-          escalation={row}
-          key={row.id}
-          reply={
-            row.status === OPEN
-              ? { draft: drafts[row.id] ?? BLANK_DRAFT, onType: edit, onResolve: resolve }
-              : undefined
-          }
-        />
+        <EscalationCard escalation={row} key={row.id} reply={boxFor(row)} />
       ))}
     </div>
   )

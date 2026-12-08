@@ -4,11 +4,13 @@
  * The rail is derived from this, so these assertions are about what each
  * role can see *and* what they can reach. The epic fixes both lists:
  * Employee gets Chat; HR administrator gets Documents, HR Inbox, Chat.
+ * ON-66 added Home, which both roles get and which leads the rail.
  */
 import { describe, expect, it } from 'vitest'
 
 import { ROLES } from '../session/roles'
 import {
+  CHAT_PATH,
   DEFAULT_PATH,
   QUICK_ACTIONS,
   ROUTES,
@@ -18,16 +20,36 @@ import {
 } from './navigation'
 
 describe('navigation', () => {
-  it('gives an Employee the chat page and nothing else', () => {
-    expect(navigationFor('employee').map((route) => route.title)).toEqual(['Chat'])
+  it('gives an Employee the home and chat pages, and nothing else', () => {
+    expect(navigationFor('employee').map((route) => route.title)).toEqual(['Home', 'Chat'])
   })
 
-  it('gives an HR administrator documents, the inbox and chat, in that order', () => {
+  it('gives an HR administrator home, documents, the inbox and chat, in that order', () => {
     expect(navigationFor('hr_administrator').map((route) => route.title)).toEqual([
+      'Home',
       'Documents',
       'HR Inbox',
       'Chat',
     ])
+  })
+
+  it('lets both roles onto the home page, which summarises what each may see', () => {
+    // One route, two sets of tiles: an HR administrator's counts are the
+    // whole queue's and an employee's are their own. The role gate inside
+    // the page is what tells them apart, so the route is open to both.
+    const home = routeFor('/home')!
+
+    for (const role of ROLES) {
+      expect(mayOpen(home, role), `${role} cannot open the home page`).toBe(true)
+    }
+  })
+
+  it('points everything that leads to the chat at the same path', () => {
+    // `CHAT_PATH` exists so the route, the quick action and the dashboard's
+    // "Ask a question" card cannot drift apart. A table entry written as a
+    // literal again would pass every other test in this file.
+    expect(routeFor(CHAT_PATH), 'the chat path is not in the route table').toBeDefined()
+    expect(QUICK_ACTIONS.employee.path).toBe(CHAT_PATH)
   })
 
   it('keeps the HR pages away from an Employee', () => {
