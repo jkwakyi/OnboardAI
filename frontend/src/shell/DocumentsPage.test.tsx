@@ -9,6 +9,12 @@
  * knowledge base: loading, empty, list, deleting, and a load failure
  * with a retry.
  *
+ * Two more states came out of ON-16's review, both of them reproduced on
+ * the real page before they were written down here: a successful reply
+ * that is not a list of documents at all, which used to take the whole
+ * page down to a blank screen, and the keyboard's position while a
+ * delete is in flight and after one has been refused.
+ *
  * These drive the real path. `renderApp` builds a real `SessionProvider`,
  * which builds a real API client, which calls the real transport, which
  * drives a fake `XMLHttpRequest` for the upload and a stubbed `fetch`
@@ -33,15 +39,18 @@ import {
   EMPTY_DETAIL,
   EMPTY_TITLE,
   LOADING_LABEL,
+  LOAD_FAILED_DETAIL,
   LOAD_FAILED_TITLE,
   NO_SECTIONS_DETAIL,
   SUCCESS_DETAIL,
   SUCCESS_TITLE,
   canRetry,
+  loadFailureMessage,
   sectionsPill,
   uploadedOn,
 } from './DocumentsPage'
 import { ApiError, NetworkError } from '../api'
+import { UNREADABLE_LIST_MESSAGE, UnreadableListError } from '../api/documents'
 
 /**
  * What the server actually answers 201 with.
@@ -795,6 +804,95 @@ describe('when the list cannot be loaded', () => {
   })
 })
 
+describe('when the server answers the list with something that is not a list', () => {
+  // A success status says the request was not refused. It says nothing
+  // about the shape of the body, and `listDocuments` declares a list - so
+  // before this was checked the page carried whatever arrived into
+  // `documents.map` and threw a TypeError there. With no error boundary
+  // above the page React unmounts the tree, and an HR administrator gets
+  // a blank screen with no retry on it instead of the error state the
+  // ticket asks for.
+
+  it('reports a failed load with a retry, for a 200 carrying an object', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({ documents: [LISTED] }))
+    await openAndSettle()
+
+    expect(screen.getByText(LOAD_FAILED_TITLE)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+
+  it('leaves the rest of the page standing, rather than blanking it', async () => {
+    // The assertions above are about a page that still exists. This is
+    // the one that fails if the tree came down: nothing else on it
+    // survives a throw out of the list's own render.
+    fetchMock.mockImplementation(async () => jsonResponse({ documents: [LISTED] }))
+    await openAndSettle()
+
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeInTheDocument()
+    expect(screen.getByText(/drop a document here/i)).toBeInTheDocument()
+  })
+
+  it('reports a failed load with a retry, for a 200 carrying null', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(null))
+    await openAndSettle()
+
+    expect(screen.getByText(LOAD_FAILED_TITLE)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeInTheDocument()
+  })
+
+  it('says what happened rather than showing an empty knowledge base', async () => {
+    // The wrong answer here is the empty state: it tells an HR
+    // administrator nothing has been uploaded, which is a different fact
+    // and sends them to upload a second copy of everything.
+    fetchMock.mockImplementation(async () => jsonResponse({ documents: [] }))
+    await openAndSettle()
+
+    expect(screen.getByText(UNREADABLE_LIST_MESSAGE)).toBeInTheDocument()
+    expect(screen.queryByText(EMPTY_TITLE)).not.toBeInTheDocument()
+  })
+
+  it('loads the list on the retry, once the server answers properly', async () => {
+    const user = userEvent.setup()
+    fetchMock.mockImplementation(async () => jsonResponse({ documents: [] }))
+    await openAndSettle()
+    await screen.findByText(LOAD_FAILED_TITLE)
+    serves([LISTED])
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByRole('region', { name: LISTED.filename })).toBeInTheDocument()
+  })
+})
+
+describe('what the list says about a failure', () => {
+  it('shows the backend’s own wording for a refusal', () => {
+    expect(loadFailureMessage(new ApiError(500, 'The database is down.'))).toBe(
+      'The database is down.',
+    )
+  })
+
+  it('shows the standing sentence when nothing answered', () => {
+    expect(loadFailureMessage(new NetworkError('could not be reached'))).toBe(
+      'could not be reached',
+    )
+  })
+
+  it('shows what was wrong with a reply that was not a list', () => {
+    expect(loadFailureMessage(new UnreadableListError(UNREADABLE_LIST_MESSAGE))).toBe(
+      UNREADABLE_LIST_MESSAGE,
+    )
+  })
+
+  it('does not put a developer’s message on the page', () => {
+    // Anything this code did not write is internal text. It still has to
+    // produce the error state - a failure with nowhere to go unmounts the
+    // page - but not by quoting itself at an HR administrator.
+    expect(loadFailureMessage(new TypeError('x.map is not a function'))).toBe(LOAD_FAILED_DETAIL)
+    expect(loadFailureMessage('a string nobody threw on purpose')).toBe(LOAD_FAILED_DETAIL)
+  })
+})
+
 describe('asking to delete a document', () => {
   it('opens a confirmation that names that document', async () => {
     serves([LISTED, ALSO_LISTED])
@@ -917,6 +1015,46 @@ describe('while the delete is in flight', () => {
 
     held.resolve()
   })
+
+  it('keeps the keyboard on something inside the confirmation', async () => {
+    // Both buttons are disabled for the duration and a disabled button
+    // cannot hold focus, so unless something moves it the browser leaves
+    // it on <body> - which takes the keyboard out of the dialog and out
+    // of reach of the Escape handler bound to it.
+    serves([LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+    const held = pending()
+
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+
+    // Two assertions, and the second is what makes this test worth
+    // having. jsdom does not always take focus off a control the moment
+    // it is disabled, where a browser does - so without it this passed
+    // whenever focus happened to be left sitting on the disabled Confirm
+    // button, which is a state no browser ever produces. Measured: with
+    // the focus move removed from the page it went red 5 times in 10,
+    // and with this line it goes red every time.
+    const active = document.activeElement as HTMLElement
+    expect(within(card).getByRole('alertdialog')).toContainElement(active)
+    expect(active).not.toBeDisabled()
+
+    held.resolve()
+  })
+
+  it('still refuses Escape, which would leave the answer nowhere to go', async () => {
+    serves([LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+    const held = pending()
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+
+    await user.keyboard('{Escape}')
+
+    expect(within(card).getByRole('alertdialog')).toBeInTheDocument()
+
+    held.resolve()
+  })
 })
 
 describe('when the delete succeeds', () => {
@@ -1000,6 +1138,59 @@ describe('when the delete is refused', () => {
 
     expect(screen.getByRole('region', { name: LISTED.filename })).toBeInTheDocument()
     expect(within(card).getByRole('button', { name: CONFIRM_LABEL })).toBeEnabled()
+  })
+
+  it('does not leave the keyboard at the top of the page', async () => {
+    // What the review probe found: focus on <body>, whose first text is
+    // the skip link, with the confirmation still open in front of it and
+    // Escape doing nothing. Asserted on the real activeElement rather
+    // than on the dialog's text, which is there either way.
+    serves([LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+    const held = pending()
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+    held.resolve({ detail: 'The document could not be removed. Please try again.' }, 500)
+    await within(card).findByText(/could not be removed/)
+
+    expect(document.activeElement).not.toBe(document.body)
+    expect(within(card).getByRole('alertdialog')).toContainElement(
+      document.activeElement as HTMLElement,
+    )
+  })
+
+  it('closes on Escape afterwards, and gives focus back to the Delete button', async () => {
+    serves([LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+    const held = pending()
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+    held.resolve({ detail: 'The document could not be removed. Please try again.' }, 500)
+    await within(card).findByText(/could not be removed/)
+
+    await user.keyboard('{Escape}')
+
+    expect(within(card).queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(within(card).getByRole('button', { name: DELETE_LABEL })).toHaveFocus()
+    // Dismissed, not deleted: the only DELETE sent is the one that was
+    // refused.
+    expect(sent('DELETE')).toHaveLength(1)
+    expect(screen.getByRole('region', { name: LISTED.filename })).toBeInTheDocument()
+  })
+
+  it('can still be given up on with Keep it', async () => {
+    serves([LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+    const held = pending()
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+    held.resolve({ detail: 'The document could not be removed. Please try again.' }, 500)
+    await within(card).findByText(/could not be removed/)
+
+    await user.click(within(card).getByRole('button', { name: CANCEL_LABEL }))
+
+    expect(within(card).queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(within(card).getByRole('button', { name: DELETE_LABEL })).toHaveFocus()
   })
 
   it('says a document somebody else removed is already gone, and reloads', async () => {

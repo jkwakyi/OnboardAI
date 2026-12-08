@@ -77,6 +77,49 @@ export function uploadDocument(
 }
 
 /**
+ * The server answered successfully, and what it sent is not a list.
+ *
+ * Its own class rather than one of the two that already exist, because
+ * it is neither of them: an `ApiError` carries the status the request was
+ * refused with and this request was not refused, and a `NetworkError`
+ * means no answer arrived when one did. What it must *not* be is nothing
+ * at all — before this existed an object or a `null` where the list
+ * should be was carried all the way into the page's `.map` and thrown
+ * there as a `TypeError`, which, with no error boundary above it, took
+ * the whole page down to a blank screen.
+ */
+export class UnreadableListError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UnreadableListError'
+  }
+}
+
+export const UNREADABLE_LIST_MESSAGE =
+  'The documents could not be read: the server answered with something other than a list of documents.'
+
+/**
+ * Whether a row really carries the fields the page is about to read.
+ *
+ * Every one of them, not just a sample: the page renders the filename as
+ * the card's accessible name, formats `size_bytes`, parses `uploaded_at`
+ * and draws the pill from `section_count`, so a row missing any of them
+ * renders a card with blanks in it rather than reporting a problem.
+ */
+function isListedDocument(row: unknown): row is ListedDocument {
+  if (row === null || typeof row !== 'object') return false
+  const fields = row as Record<string, unknown>
+  return (
+    typeof fields.id === 'number' &&
+    typeof fields.filename === 'string' &&
+    typeof fields.content_type === 'string' &&
+    typeof fields.size_bytes === 'number' &&
+    typeof fields.uploaded_at === 'string' &&
+    typeof fields.section_count === 'number'
+  )
+}
+
+/**
  * Every document in the knowledge base, newest first (ON-16).
  *
  * **The order is the server's.** Re-sorting here would be a second
@@ -88,15 +131,28 @@ export function uploadDocument(
  * Not filtered by uploader either, and not filterable: the knowledge
  * base is one shared thing, and a list showing only your own would hide
  * half of what employees are being answered from.
+ *
+ * **The body is checked before it is returned as a list.** A successful
+ * status is not a promise about the shape of what came with it — a
+ * proxy, a misconfigured route or a future change to the endpoint can
+ * all answer 200 with something else — and the declared return type
+ * makes every caller downstream trust it. This is the one place that can
+ * tell, so it is the place that looks.
  */
-export function listDocuments(
+export async function listDocuments(
   client: ApiClient,
   options: { signal?: AbortSignal } = {},
 ): Promise<ListedDocument[]> {
-  return client.request<ListedDocument[]>('/documents', {
+  const body = await client.request<unknown>('/documents', {
     method: 'GET',
     signal: options.signal,
   })
+
+  if (!Array.isArray(body) || !body.every(isListedDocument)) {
+    throw new UnreadableListError(UNREADABLE_LIST_MESSAGE)
+  }
+
+  return body
 }
 
 /**

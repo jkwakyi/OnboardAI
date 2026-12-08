@@ -1,10 +1,21 @@
 /**
- * The Documents API client (ON-42).
+ * The Documents API client (ON-42, extended in ON-16).
+ *
+ * ON-16 adds the list and the delete, and with the list the one thing
+ * this layer is the only place that can do: deciding whether a reply
+ * that arrived successfully is actually a list of documents.
  */
 import { describe, expect, it, vi } from 'vitest'
 
 import { createApiClient } from './client'
-import { FILE_FIELD, deleteDocument, listDocuments, uploadDocument } from './documents'
+import {
+  FILE_FIELD,
+  UNREADABLE_LIST_MESSAGE,
+  UnreadableListError,
+  deleteDocument,
+  listDocuments,
+  uploadDocument,
+} from './documents'
 
 function clientThatRecords() {
   const upload = vi.fn().mockResolvedValue({ id: 1 })
@@ -167,6 +178,75 @@ describe('listing the documents', () => {
     await listDocuments(client, { signal })
 
     expect(request).toHaveBeenCalledWith('/documents', { method: 'GET', signal })
+  })
+})
+
+describe('when a successful reply is not a list of documents', () => {
+  // A 200 says the request was not refused. It says nothing about the
+  // shape of what came with it, and the declared return type makes every
+  // caller believe it is a list. Before this check the page carried an
+  // object straight into `.map` and threw a TypeError there, which with
+  // no error boundary above it blanked the whole page.
+
+  it.each([
+    ['an object', { documents: [LISTED] }],
+    ['null', null],
+    ['a bare number', 7],
+    ['a string', '[]'],
+    // What `client.request` returns for a 204, which is not a list either.
+    ['nothing at all', undefined],
+  ])('refuses %s rather than passing it on', async (_name, body) => {
+    const { client } = clientThatAnswers(body)
+
+    await expect(listDocuments(client)).rejects.toThrow(UnreadableListError)
+  })
+
+  it('refuses a list whose rows are not documents', async () => {
+    // An array passes `.map` and renders a run of cards with no name, no
+    // size and no pill - which reads as a knowledge base full of broken
+    // documents rather than as a reply that could not be read.
+    const { client } = clientThatAnswers(['handbook.pdf', 'leave-policy.pdf'])
+
+    await expect(listDocuments(client)).rejects.toThrow(UnreadableListError)
+  })
+
+  it.each([
+    'id',
+    'filename',
+    'content_type',
+    'size_bytes',
+    'uploaded_at',
+    'section_count',
+  ])('refuses a row with no %s, which the page renders', async (field) => {
+    const row: Record<string, unknown> = { ...LISTED }
+    delete row[field]
+    const { client } = clientThatAnswers([row])
+
+    await expect(listDocuments(client)).rejects.toThrow(UnreadableListError)
+  })
+
+  it('refuses a row whose section count arrived as a string', async () => {
+    // The pill is drawn by comparing it against 0 and 1, and '0' > 1 is
+    // false while '0' === 0 is also false, so a string count renders as
+    // "No sections" on a document that has nine.
+    const { client } = clientThatAnswers([{ ...LISTED, section_count: '9' }])
+
+    await expect(listDocuments(client)).rejects.toThrow(UnreadableListError)
+  })
+
+  it('says what went wrong in words a page can show', async () => {
+    const { client } = clientThatAnswers({ documents: [] })
+
+    await expect(listDocuments(client)).rejects.toThrow(UNREADABLE_LIST_MESSAGE)
+  })
+
+  it('still accepts a row carrying fields this does not know about', async () => {
+    // Forward compatibility: a field added to the endpoint must not make
+    // the whole list unreadable, because the page reads the ones it needs
+    // by name and ignores the rest.
+    const { client } = clientThatAnswers([{ ...LISTED, uploaded_by: 8 }])
+
+    await expect(listDocuments(client)).resolves.toHaveLength(1)
   })
 })
 
