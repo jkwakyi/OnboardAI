@@ -54,6 +54,25 @@ const FULL_VIEWPORT = /^100(vh|vw|dvh|dvw|svh|svw|lvh|lvw)$/i
 /** CSS comments, which may legitimately quote a pixel value. */
 const COMMENTS = /\/\*[\s\S]*?\*\//g
 
+/**
+ * A media query's condition: everything from `@media` to the `{` that
+ * opens its block (ON-67).
+ *
+ * This is the one place a length is not a design value a token could own.
+ * A breakpoint is a *condition* - "is the window at least this wide" -
+ * and CSS does not allow a custom property in a media feature's value:
+ * `@media (min-width: var(--bp-tablet))` is invalid and silently never
+ * matches, so the rule below cannot be satisfied by tokenising it. There
+ * is no PostCSS plugin in this build either, so `@custom-media` is not
+ * available.
+ *
+ * The exemption is the condition and nothing else. The `[^{]*` stops at
+ * the brace, so the declarations inside the block are still scanned - a
+ * `padding: 14px` written under a breakpoint is as much of an offence as
+ * one written outside it, and the tests below prove that.
+ */
+const MEDIA_CONDITION = /@media[^{]*/g
+
 /** Every shipped stylesheet, as a path relative to `src/`. */
 function stylesheets(): string[] {
   return SCANNED_DIRS.flatMap((dir) =>
@@ -63,8 +82,22 @@ function stylesheets(): string[] {
   )
 }
 
+/**
+ * The lengths in a stylesheet that a token should have owned.
+ *
+ * The scan and the exemption tests both go through here on purpose. When
+ * they were separate, the test that proved the viewport exemption was
+ * narrow could pass while the scan applied something else entirely - so
+ * the proof was about a copy of the rule rather than the rule.
+ */
+function measurements(css: string): string[] {
+  const scanned = css.replace(COMMENTS, '').replace(MEDIA_CONDITION, '@media')
+
+  return (scanned.match(LENGTH) ?? []).filter((length) => !FULL_VIEWPORT.test(length))
+}
+
 function declarations(file: string): string {
-  return readFileSync(join(SRC_DIR, file), 'utf8').replace(COMMENTS, '')
+  return readFileSync(join(SRC_DIR, file), 'utf8')
 }
 
 describe('shipped stylesheets', () => {
@@ -83,9 +116,7 @@ describe('shipped stylesheets', () => {
     const offences: string[] = []
 
     for (const file of stylesheets()) {
-      const found = (declarations(file).match(LENGTH) ?? []).filter(
-        (length) => !FULL_VIEWPORT.test(length),
-      )
+      const found = measurements(declarations(file))
       if (found.length > 0) {
         offences.push(`${file}: ${[...new Set(found)].join(', ')}`)
       }
@@ -113,13 +144,49 @@ describe('shipped stylesheets', () => {
     // The exemption is narrow on purpose. Without this, widening it later
     // to "any viewport unit" would go unnoticed and let a chosen fraction
     // of the screen into a stylesheet.
-    const offending = (css: string) =>
-      (css.match(LENGTH) ?? []).filter((length) => !FULL_VIEWPORT.test(length))
+    expect(measurements('height: 100dvh;')).toEqual([])
+    expect(measurements('height: 100vh;')).toEqual([])
+    expect(measurements('max-height: 80vh;')).toEqual(['80vh'])
+    expect(measurements('width: 50vw;')).toEqual(['50vw'])
+  })
 
-    expect(offending('height: 100dvh;')).toEqual([])
-    expect(offending('height: 100vh;')).toEqual([])
-    expect(offending('max-height: 80vh;')).toEqual(['80vh'])
-    expect(offending('width: 50vw;')).toEqual(['50vw'])
+  it('exempts a breakpoint, because no token can express one', () => {
+    // ON-67. The shell has to say "at least 1024px wide" somewhere, and a
+    // custom property is not allowed in a media feature's value.
+    expect(measurements('@media (width >= 1024px) { .rail { gap: 0; } }')).toEqual([])
+    expect(measurements('@media (min-width: 640px) { .rail { gap: 0; } }')).toEqual([])
+    expect(measurements('@media (640px <= width < 1024px) { .rail { gap: 0; } }')).toEqual(
+      [],
+    )
+  })
+
+  it('exempts the condition and nothing inside the block', () => {
+    // The half of the exemption that keeps it narrow, and the half a
+    // blanket `@media` ignore would have lost. A measurement written
+    // under a breakpoint is the same offence as one written above it -
+    // in fact it is the likelier one, since "just for phones" is how a
+    // stray pixel value gets talked into a stylesheet.
+    expect(measurements('@media (width < 640px) { .rail { padding: 14px; } }')).toEqual([
+      '14px',
+    ])
+
+    // The brace ends the exemption, so a length on the same line as the
+    // condition is still caught.
+    expect(measurements('@media (width < 640px) { .rail { inset-inline-start: 2rem; } }')).toEqual(
+      ['2rem'],
+    )
+
+    // And so is one after the block closes.
+    expect(
+      measurements('@media (width < 640px) { .a { gap: 0; } } .b { gap: 3px; }'),
+    ).toEqual(['3px'])
+
+    // A declaration outside any media query is untouched by the change.
+    expect(measurements('.rail { width: 1024px; }')).toEqual(['1024px'])
+
+    // `@supports` and `@container` get no exemption: neither needs one,
+    // and a length in a container query is a design value like any other.
+    expect(measurements('@container (width > 30rem) { .a { gap: 0; } }')).toEqual(['30rem'])
   })
 
   it('are each imported by the module they belong to', () => {

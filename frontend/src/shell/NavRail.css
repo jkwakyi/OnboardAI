@@ -1,5 +1,12 @@
 /*
- * The left rail (ON-65).
+ * The left rail (ON-65), which is also the icon rail and the phone
+ * slide-over (ON-67).
+ *
+ * Everything outside a media query is the 1024px-and-wider rail, unchanged
+ * from ON-65. The two blocks at the bottom narrow it. Breakpoints are
+ * 640px and 1024px and nothing else; see the note at the top of
+ * AppShell.css for why a breakpoint is written as a literal here when
+ * every other length in this file is a token.
  */
 
 .rail {
@@ -107,4 +114,145 @@
 .rail__role {
   color: var(--text-muted);
   font-size: var(--text-xs);
+}
+
+/*
+ * The close control. Out of the document entirely at every width where
+ * the rail is already on screen, which is also what keeps it out of the
+ * tab order there - `display: none` rather than a transparent button a
+ * keyboard would still stop on.
+ *
+ * Doubled up with `.oa-button` for the same reason QuickAction.css does
+ * it: one class each would leave the winner to stylesheet order.
+ */
+.rail__close.oa-button {
+  display: none;
+}
+
+/*
+ * 640px to 1023px: the icons, without the words.
+ *
+ * The labels are **clipped, not removed.** `display: none` or
+ * `visibility: hidden` would take each one out of the accessibility tree
+ * and leave a row of buttons that announce nothing, which is the whole
+ * failure this pass is about. Absolute positioning takes them out of the
+ * flex flow so they cost no width, `clip-path` paints nothing, and the
+ * text is still the link's accessible name.
+ *
+ * `inset: 0` resolves against `.rail`, which is why it is positioned
+ * here: every clipped label is then exactly the rail's box, so none of
+ * them can overflow it and widen the scroll area. `pointer-events: none`
+ * because those boxes do overlap the links they belong to.
+ *
+ * The width is `auto` rather than a second token: sized to its content,
+ * the rail tracks the icon size instead of needing a number kept in step
+ * with it by hand.
+ */
+@media (640px <= width < 1024px) {
+  .rail {
+    position: relative;
+    align-items: center;
+    width: auto;
+  }
+
+  .rail__name,
+  .rail__group-title,
+  .rail__label,
+  .rail__who,
+  .rail .oa-quick .oa-button__label {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    pointer-events: none;
+    white-space: nowrap;
+  }
+
+  .rail__group,
+  .rail__links {
+    align-items: center;
+    align-self: stretch;
+  }
+
+  .rail__link {
+    gap: 0;
+    justify-content: center;
+  }
+
+  .rail .oa-quick.oa-button {
+    justify-content: center;
+    width: auto;
+  }
+
+  .rail__user {
+    align-self: stretch;
+    justify-content: center;
+  }
+}
+
+/*
+ * Under 640px: a slide-over.
+ *
+ * `visibility: hidden` while closed is what takes it out of the tab order
+ * and the accessibility tree, so a keyboard user on a phone does not tab
+ * through a menu that is off the side of the screen. Nothing in
+ * JavaScript knows this width exists - the panel is in the DOM at every
+ * size and the stylesheet decides whether it is reachable.
+ *
+ * **`visibility` is switched here, never interpolated, and that is a focus
+ * bug rather than a matter of taste.**
+ *
+ * It was written as `transition: ... visibility var(--transition)` first.
+ * Opened in Chrome at 375px, the panel appeared and `document.activeElement`
+ * was still the document rather than anything inside it - the effect that
+ * is supposed to move focus onto the close control had run and done
+ * nothing. CSS interpolates `visibility` as a step that holds the
+ * *visible* end of the pair for the whole duration (measured here: right
+ * after flipping the panel closed, `getComputedStyle` still reported
+ * `visible`), so on the way in the panel is still computing as hidden in
+ * the frame the attribute changes - and `focus()` on a hidden element
+ * fails silently. That is how a menu ends up open with the keyboard left
+ * on the page behind it.
+ *
+ * jsdom resolves no stylesheet, so nothing in the test suite could have
+ * caught this; it took opening the page. The test that guards it reads
+ * this file as text and is named for that limitation.
+ *
+ * So: zero duration both ways, with a delay on the way out only, which
+ * still lets the panel finish sliding before it disappears.
+ */
+@media (width < 640px) {
+  .rail {
+    position: fixed;
+    z-index: 2;
+    inset-block: 0;
+    inset-inline-start: 0;
+    max-width: 100%;
+    box-shadow: var(--shadow-raised);
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform var(--transition),
+      visibility 0s linear var(--transition-duration);
+  }
+
+  .rail[data-open="true"] {
+    visibility: visible;
+    transform: translateX(0);
+    transition: transform var(--transition), visibility 0s;
+  }
+
+  .rail__close.oa-button {
+    display: inline-flex;
+    align-self: flex-end;
+  }
+
+  /* 44px, the figure ON-67 names, as a floor rather than a height: a
+     label that needs two lines still gets them. */
+  .rail__link,
+  .rail__close.oa-button,
+  .rail__user .oa-button,
+  .rail .oa-quick.oa-button {
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
 }

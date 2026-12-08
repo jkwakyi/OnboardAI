@@ -115,6 +115,16 @@
      to explain what it would have done. */
   --disabled-opacity: 0.45;
 
+  /* The smallest a control may be drawn where the pointer is a finger
+     (ON-67). 44px, the WCAG 2.5.5 target size.
+
+     The two control heights above are deliberately smaller: a mouse does
+     not need 44px, and making every button this tall on a desktop would
+     cost a list row half its density. Only the phone breakpoint raises a
+     control to this, so the token is a floor applied under one media
+     query rather than a height anything is drawn at by default. */
+  --touch-target-min: 2.75rem; /* 44px */
+
   /* ----- Component measurements (ON-64) --------------------------------
      Sizes a single component needs that none of the scales above describes.
      They live here rather than in the component because the rule is that a
