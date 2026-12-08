@@ -261,11 +261,16 @@ describe('counting escalations', () => {
   })
 
   it('counts a reply by the reply, not by the status', () => {
-    // The contracts fill `hr_reply` and `resolved_at` together, so neither
+    // The contracts fill `hr_reply` and `resolved_at` together, so none
     // of these rows should exist. They are here to pin which field each
     // count reads: "Replies received" is about HR's answer having
     // arrived, and counting the status instead would be invisible on
     // every row the server actually sends.
+    //
+    // Two of one kind and one of the other on purpose. With one each, a
+    // count that read the status instead returned the same number and
+    // this test went green over the swap - which it did, until the fault
+    // injection pass caught it.
     const silent: EscalationDetail = {
       ...JURY_DUTY,
       id: 51,
@@ -279,11 +284,11 @@ describe('counting escalations', () => {
       hr_reply: 'Already answered.',
     }
 
-    expect(countEscalations([silent, early])).toEqual({
-      sent: 2,
-      open: 1,
+    expect(countEscalations([silent, early, { ...early, id: 53 }])).toEqual({
+      sent: 3,
+      open: 2,
       resolved: 1,
-      replied: 1,
+      replied: 2,
     })
   })
 
