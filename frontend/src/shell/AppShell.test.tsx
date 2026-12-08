@@ -10,23 +10,30 @@
  * and two of those pages read a list the moment they mount: the HR Inbox
  * reads `GET /api/escalations` (ON-21) and the Admin Upload Page reads
  * `GET /api/documents` (ON-16). Unstubbed, those go to whatever is
- * listening on 127.0.0.1:8000 - and a backend that is running refuses a
- * test token with a 401, which the API client turns into a sign-out,
- * because a 401 means the session is over wherever it arrives from. So
- * the session went away underneath the test. The redirect to the login
- * page is applied in an effect, so the render in between has no shell in
- * it at all, and `follows a link in the rail` then failed against an
- * empty document.
+ * listening on 127.0.0.1:8000, so the file would be partly about what
+ * happens to be running on this machine. That is reason enough for the
+ * stub, and it is the only claim made for it here.
  *
- * Measured rather than reasoned about: 5 failures in 8 runs without the
- * stub, 0 in 10 with it, and the probe that settled the cause read back
- * `sessionStorage` mid-test and found the token already cleared. The
- * stub is what makes this file about the shell again instead of about
- * what happens to be running on this machine.
+ * **It is not why this file used to flake, and the difference cost a
+ * review round.** An earlier version of this comment said the cause was
+ * a live backend answering a test token with a 401, which the API client
+ * turns into a sign-out, and quoted 5 failures in 8 runs without the stub
+ * against 0 in 10 with it. The stub went in and the file still failed
+ * about half its runs; a reviewer instrumented it and found no request
+ * had been made at all, the session intact, and the heading still the
+ * previous page's. On `main`, with no stub and no backend involvement,
+ * 4 of 8 runs fail the same way.
+ *
+ * The real cause is a navigation race. `await userEvent.click(...)`
+ * resolves when React has flushed the click, but react-router applies the
+ * route change inside a transition, so an assertion on the next line can
+ * run against the render from before the navigation. Every assertion that
+ * follows a navigation in this file now waits for it. Three did not, and
+ * those three were the ones that failed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { screen } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 import { CONTENT_ID } from './AppShell'
@@ -147,10 +154,17 @@ describe('the keyboard', () => {
 
     await userEvent.click(screen.getByRole('link', { name: 'Chat' }))
 
-    expect(screen.getByRole('link', { name: 'Chat' })).toHaveAttribute(
-      'aria-current',
-      'page',
-    )
+    // Waited for, not asserted straight away. `userEvent.click` resolves
+    // once React has flushed the click, but react-router applies the route
+    // change inside a transition - so the very next line can run against
+    // the render from before the navigation. That is what made this file
+    // fail roughly half its runs.
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: 'Chat' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+    })
     expect(screen.getByRole('link', { name: 'Documents' })).not.toHaveAttribute(
       'aria-current',
     )
@@ -163,7 +177,11 @@ describe('navigating', () => {
 
     await userEvent.click(screen.getByRole('link', { name: 'HR Inbox' }))
 
-    expect(screen.getByRole('heading', { level: 1, name: 'HR Inbox' })).toBeInTheDocument()
+    // `findBy`, not `getBy`: the route change lands in a transition after
+    // the click resolves. See the note in "marks the active link".
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'HR Inbox' }),
+    ).toBeInTheDocument()
   })
 
   it('follows the quick action', async () => {
@@ -171,7 +189,9 @@ describe('navigating', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Upload a document' }))
 
-    expect(screen.getByRole('heading', { level: 1, name: 'Documents' })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Documents' }),
+    ).toBeInTheDocument()
   })
 
   it('signs out to the login page', async () => {
