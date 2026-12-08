@@ -55,9 +55,42 @@ calls the API. The design is fixed and lives in [`docs/`](docs/), where the
 Interface Contracts are the source of truth for every endpoint, field and
 error format.
 
+## Documentation
+
+| Guide | What's in it |
+| --- | --- |
+| [Installation guide](docs/INSTALL.md) | Setup step by step, settings, and troubleshooting |
+| [User manual](docs/USER-MANUAL.md) | How employees and HR administrators use each page |
+| [API reference](docs/API.md) | Every endpoint, with requests, responses and errors |
+| [Architecture](docs/ARCHITECTURE.md) | The architecture diagram explained, and where each part lives in the code |
+| [CI/CD](docs/CI-CD.md) | The GitHub Actions pipeline, coverage reports, and deployment status |
+| [Technical debt](TECHNICAL-DEBT.md) | Every shortcut taken, why, and how it gets paid back |
+
 ---
 
 # Getting it running
+
+## The quick way: double-click to start
+
+Install the three tools listed in the next section, then download or clone
+the project and double-click:
+
+- **Windows:** `Start OnboardAI (Windows).bat`
+- **Mac:** `Start OnboardAI (Mac).command`
+
+It does every step below for you: it creates `.env` with the demo
+passwords, starts the databases, installs everything, creates the demo
+accounts, starts the backend and frontend, and opens
+<http://localhost:5173>. The first run takes a few minutes; after that it
+starts in seconds. Keep the window open while you use OnboardAI, and close
+it (or press Ctrl+C) to stop.
+
+With no Embedding API key in `.env`, it uses the free mock embeddings, so
+answers will be visibly wrong. See [About the API key](#about-the-api-key)
+for real answers. If anything goes wrong, the window says what to do, and
+the [installation guide](docs/INSTALL.md#troubleshooting) has fixes.
+
+The steps below are the same setup done by hand.
 
 ## What you need installed
 

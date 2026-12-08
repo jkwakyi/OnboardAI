@@ -9,3 +9,7 @@
 *.pdf binary
 *.docx binary
 *.drawio text eol=lf
+
+# The double-click launchers need their platform's line endings.
+*.bat text eol=crlf
+*.command text eol=lf
