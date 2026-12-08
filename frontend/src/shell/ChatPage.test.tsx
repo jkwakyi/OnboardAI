@@ -394,6 +394,90 @@ it('sends on Enter and does not send on Shift+Enter', async () => {
   await waitFor(() => expect(callsTo('ask')).toHaveLength(1))
 })
 
+// --- the phone layout (ON-67) -------------------------------------------
+
+/**
+ * The composer stays on screen on a phone while the transcript moves.
+ *
+ * **These assert the stylesheet, and that is a limitation, not a
+ * choice.** jsdom has no layout: every element reports zero by zero, it
+ * runs no media query, and `getComputedStyle` will not resolve a class
+ * to a declaration from a stylesheet the test never loaded. So there is
+ * no way here to measure that the composer is at the bottom of a 375px
+ * viewport. What is checked is that the rule saying so is present and
+ * scoped the way it is meant to be - and separately, through the DOM,
+ * that the composer is still the last thing on the page, because a
+ * sticky element that moved earlier in the flow would be pinned above
+ * the answers rather than below them.
+ *
+ * Whether it looks right at 375px is unverified. Nobody has opened a
+ * browser at any width during this work.
+ */
+describe('on a phone', () => {
+  async function chatCss(): Promise<string> {
+    const { readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { SRC_DIR } = await import('../test/paths')
+    return readFileSync(join(SRC_DIR, 'shell', 'ChatPage.css'), 'utf8')
+  }
+
+  /** The declarations of one rule, with comments taken out. */
+  function block(css: string, selector: string): string {
+    const bare = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    const found = new RegExp(`${selector.replace('.', '\\.')}\\s*\\{([^}]*)\\}`).exec(bare)
+    if (found === null) throw new Error(`${selector} has no rule in ChatPage.css`)
+    return found[1]
+  }
+
+  it('pins the composer to the bottom, outside any media query', async () => {
+    const css = await chatCss()
+    // Mobile-first: the pin is the unqualified rule, so it applies at
+    // the narrowest width without a query having to match.
+    const unqualified = css.replace(/\/\*[\s\S]*?\*\//g, '').split('@media')[0]
+
+    expect(unqualified).toMatch(/\.chat__composer\s*\{[^}]*position:\s*sticky/)
+    expect(block(css, '.chat__composer')).toMatch(/inset-block-end:\s*0/)
+    // Without a stacking context it is painted under the turns above it,
+    // which come later in the DOM.
+    expect(block(css, '.chat__composer')).toMatch(/z-index:/)
+  })
+
+  it('releases the pin at the agreed tablet width and no other', async () => {
+    const css = (await chatCss()).replace(/\/\*[\s\S]*?\*\//g, '')
+    // The query that turns it off, and the width it turns off at: 640px
+    // is the width both halves of ON-67 use for "no longer a phone".
+    expect(css).toMatch(
+      /@media \(min-width: 640px\) \{\s*\.chat__composer \{\s*position: static;/,
+    )
+    expect(css).not.toMatch(/max-width/)
+  })
+
+  it('leaves the composer last in the document, where sticky puts it on screen', async () => {
+    // The DOM half, which is testable. `position: sticky` does not move
+    // an element in the flow - it offsets where it paints - so a
+    // composer that was moved above the transcript would be pinned to
+    // the bottom of the screen and still be read, and tabbed to, before
+    // the answers it belongs under.
+    open()
+    await ask()
+    await screen.findByText(ANSWERED.answer)
+
+    const page = document.querySelector('.chat')
+    if (page === null) throw new Error('the chat page did not render')
+    const composer = page.querySelector('.chat__composer')
+    if (composer === null) throw new Error('the composer did not render')
+    expect(page.lastElementChild).toBe(composer)
+
+    // And the transcript really is above it, rather than the composer
+    // being the only child.
+    const transcript = page.querySelector('.chat__transcript')
+    if (transcript === null) throw new Error('the transcript did not render')
+    expect(
+      transcript.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+})
+
 it('brings the newest turn into view', async () => {
   /**
    * A long answer pushes the question that prompted it off the top, and

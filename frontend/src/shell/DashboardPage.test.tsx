@@ -426,6 +426,89 @@ describe('an HR administrator', () => {
     ).toHaveLength(2)
   })
 
+  it('retries from the keyboard, on the tile the keyboard is on', async () => {
+    /**
+     * ON-67: every action reachable and operable without a mouse.
+     *
+     * Two tiles are failing here and each has its own Try again, which
+     * is TD-52's subject. The test is that Tab stops on them in the
+     * order the tiles are drawn in and that Enter presses the one it is
+     * on - not merely that a Try again exists somewhere. The documents
+     * tile is first, so one Tab from the top of the content reaches it.
+     */
+    answerDocuments(
+      { status: 500, body: { detail: 'The knowledge base is unavailable.' } },
+      { ...OK, body: DOCUMENTS },
+    )
+    answerEscalations({ status: 500, body: { detail: 'The queue is unavailable.' } })
+    openAs(HR_TOKEN)
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: 'Try again' })).toHaveLength(4)
+    })
+
+    const user = userEvent.setup()
+    const retryOn = (label: string) =>
+      within(tile(label)).getByRole('button', { name: 'Try again' })
+
+    // The order first, while every tile is still failing: Tab from the
+    // documents tile's retry reaches the next failing tile's, not
+    // something further down the page.
+    retryOn(DOCUMENTS_LABEL).focus()
+    await user.tab()
+    expect(retryOn(OPEN_LABEL)).toHaveFocus()
+
+    // Then operate the one the keyboard started on.
+    retryOn(DOCUMENTS_LABEL).focus()
+    expect(retryOn(DOCUMENTS_LABEL)).toHaveFocus()
+    await user.keyboard('{Enter}')
+
+    await waitFor(() => {
+      expect(value(DOCUMENTS_LABEL)).toBe('2')
+    })
+    expect(requests('GET').filter(([url]) => url.endsWith('/documents'))).toHaveLength(2)
+  })
+
+  it('drops the keyboard when a retried tile recovers, which is unfixed', async () => {
+    /**
+     * Recorded as it behaves, rather than asserted as it should (ON-67).
+     *
+     * A tile that recovers replaces its error card - and the Try again
+     * button the keyboard was on - with the count. Nothing then moves
+     * focus, so the browser leaves it on `<body>` and the next Tab
+     * starts the page again at the skip link. It is the same shape as
+     * the delete that was fixed on the Documents page, where the fix
+     * was to send focus to a heading that survives; here there is no
+     * obvious survivor, because what replaces the card is the number
+     * the person asked for and a tile carries no control.
+     *
+     * Not fixed here: it needs a focus target chosen for every tile,
+     * which is a change to what the dashboard is made of rather than to
+     * how it reflows, and TD-52 already has the multi-error layout down
+     * as the thing to look at. This test is what stops the behaviour
+     * being rediscovered - and it fails the day somebody fixes it,
+     * which is the right moment to delete it.
+     */
+    answerDocuments(
+      { status: 500, body: { detail: 'The knowledge base is unavailable.' } },
+      { ...OK, body: DOCUMENTS },
+    )
+    openAs(HR_TOKEN)
+
+    const user = userEvent.setup()
+    await waitFor(() => {
+      expect(within(tile(DOCUMENTS_LABEL)).getByRole('button', { name: 'Try again' }))
+        .toBeInTheDocument()
+    })
+    within(tile(DOCUMENTS_LABEL)).getByRole('button', { name: 'Try again' }).focus()
+    await user.keyboard('{Enter}')
+
+    await waitFor(() => {
+      expect(value(DOCUMENTS_LABEL)).toBe('2')
+    })
+    expect(document.activeElement).toBe(document.body)
+  })
+
   it('stays on screen when the answer is not a list at all', async () => {
     // A 200 carrying an object reached `.map` on the Documents page and,
     // with no error boundary above it, blanked the whole page. The tiles

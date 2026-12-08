@@ -1,8 +1,19 @@
 /*
- * The Admin Upload Page (ON-42).
+ * The Admin Upload Page (ON-42, reflowed in ON-67).
  *
- * Tokens only - every value here is a variable from ON-63. A page that
- * names its own colours or spacings is a page the theme cannot reach.
+ * **Mobile-first, and only two widths in the whole file.** The rules
+ * outside a media query are the phone's and the queries add back what a
+ * wider screen can afford. Written with `min-width` only on purpose: a
+ * `max-width: 639px` next to a `min-width: 640px` leaves 639.5px
+ * matching neither, and a browser on a fractional device pixel ratio
+ * really does report a width like that. 640px and 1024px are the two
+ * widths ON-67 fixes for both halves of the work.
+ *
+ * Tokens only for everything that is a measurement - every value here is
+ * a variable from ON-63. The breakpoints are the exception, and are a
+ * condition rather than a design value: a custom property is not allowed
+ * in a media query's feature value, so `@media (min-width:
+ * var(--bp-tablet))` is invalid CSS that silently never matches.
  */
 
 .documents {
@@ -25,12 +36,11 @@
 /*
  * Wraps rather than breaking at a width.
  *
- * A media query would need a pixel value, and a custom property cannot be
- * used in one - so a breakpoint here would be the one hardcoded
- * measurement in a shipped stylesheet, which `noHardcodedSizes` rightly
- * refuses. Wrapping gets the same result from the content itself: the
- * caption drops below the ring exactly when it no longer fits beside it,
- * at whatever width that turns out to be.
+ * Left as wrapping even now that breakpoints are available, because
+ * wrapping is the better answer here and always was: the caption drops
+ * below the ring exactly when it no longer fits beside it, at whatever
+ * width that turns out to be, including inside a card that is narrow for
+ * reasons that have nothing to do with the viewport.
  */
 .documents__progress {
   display: flex;
@@ -55,11 +65,28 @@
   font-size: var(--text-sm);
 }
 
+/*
+ * Size, Type and Uploaded: a three-column table of facts about a
+ * document, in one column on a phone.
+ *
+ * `flex-wrap: wrap` alone would have wrapped it at some width, but a
+ * wrapped row of three is two on one line and one below - a ragged
+ * two-column table rather than the single column ON-67 asks for under
+ * 640px. The row comes back at 640px.
+ */
 .documents__facts {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
+  flex-direction: column;
+  gap: var(--space-3);
   margin-top: var(--space-4);
+}
+
+@media (min-width: 640px) {
+  .documents__facts {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
 }
 
 /* The same treatment as a card's section label, from the same tokens,
@@ -77,4 +104,79 @@
   color: var(--text);
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
+}
+
+/*
+ * The delete confirmation.
+ *
+ * These four declarations were a `CONFIRM_LAYOUT` object in
+ * `DocumentsPage.tsx`, carrying token references as inline styles with a
+ * comment saying they belonged here. They do: `base.css` resets
+ * paragraph margins, so without them the question, the warning and the
+ * two buttons sit flush against each other. Moving them changes where
+ * they are written, not what they say - and it takes the page's last
+ * inline `style` attribute with it, which is what `avoid-inline-spacing`
+ * exists to object to.
+ */
+.documents__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  align-items: flex-start;
+}
+
+/*
+ * Delete document and Keep it.
+ *
+ * Stacked on a phone and side by side from 640px. Two 44px controls plus
+ * the gap come to more than a 375px screen has once the card's own
+ * padding is taken off, and a destructive confirmation is the last place
+ * to let a label wrap mid-word or a button slide off the edge.
+ * `align-items: stretch` rather than a width, so each button is as wide
+ * as the column and the pair cannot end up different sizes.
+ */
+.documents__confirm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  align-self: stretch;
+  align-items: stretch;
+}
+
+@media (min-width: 640px) {
+  .documents__confirm-actions {
+    flex-direction: row;
+    align-self: auto;
+    align-items: center;
+  }
+}
+
+/*
+ * The phone's touch targets.
+ *
+ * `--control-height-md` is 40px and `--control-height-sm` is 32px, both
+ * under the 44px ON-67 asks for on a phone - and Delete, Delete document
+ * and Keep it are all `sm`. `min-height` rather than `height` so it only
+ * ever grows a control, and `:where()` so this does not raise the
+ * specificity of Button's own rules.
+ *
+ * Lifted again at 640px: 44px is the phone minimum, not a new height for
+ * the design everywhere.
+ *
+ * **`--touch-target-min` is not declared yet, so this does nothing
+ * today.** 44px is a design value and belongs in `tokens.css` with every
+ * other length, and that file is the shell half of ON-67's; the token is
+ * reported to it as `--touch-target-min: 2.75rem`. Until it lands, a
+ * `var()` with no value and no fallback makes the declaration invalid at
+ * computed-value time, which drops it and leaves `min-height` at its
+ * initial `auto` - so the buttons keep their 32px.
+ */
+.documents :where(.oa-button) {
+  min-height: var(--touch-target-min);
+}
+
+@media (min-width: 640px) {
+  .documents :where(.oa-button) {
+    min-height: auto;
+  }
 }
