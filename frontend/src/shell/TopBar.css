@@ -1,5 +1,8 @@
 /*
- * The top bar (ON-65).
+ * The top bar (ON-65), with the phone menu button added in ON-67.
+ *
+ * One breakpoint, 640px, the same figure the rail uses. See the note at
+ * the top of AppShell.css for why it is a literal.
  */
 
 .topbar {
@@ -31,4 +34,53 @@
   letter-spacing: var(--label-tracking);
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+/*
+ * The menu button.
+ *
+ * `display: none` above 640px, where the rail is on screen and there is
+ * nothing to open. That is also what keeps it out of the tab order at
+ * those widths, and what makes the shell's `menuOpen` state reachable on
+ * a phone only: nothing in JavaScript tests the width.
+ */
+.topbar__menu {
+  display: none;
+}
+
+@media (width < 640px) {
+  .topbar {
+    gap: var(--space-3);
+    padding-inline: var(--space-4);
+  }
+
+  /* The title takes the slack, so the menu button sits against the
+     leading edge and the role chip against the trailing one. */
+  .topbar__title {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .topbar__menu {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+
+    /* 44px, the figure ON-67 names for a finger. */
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+    padding-inline: var(--space-3);
+    border: var(--border-width) solid var(--border-strong);
+    border-radius: var(--radius-input);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+
+  .topbar__menu:hover {
+    border-color: var(--text-muted);
+  }
 }
