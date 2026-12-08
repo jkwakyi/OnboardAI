@@ -199,7 +199,13 @@ describe('navigating', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Sign out' }))
 
+    // Waited for, like every other assertion after a click in this file.
+    // Signing out clears the session and the redirect to the login page is
+    // applied in an effect, so the render straight after the click can
+    // still be the shell. Asserting the login page has arrived first is
+    // also what makes the `queryByRole` below meaningful: a "navigation is
+    // gone" check that runs too early passes for the wrong reason.
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument()
     expect(screen.queryByRole('navigation', { name: 'Navigation' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument()
   })
 })

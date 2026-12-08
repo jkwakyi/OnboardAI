@@ -63,6 +63,9 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-44](#td-44--releasing-the-retrieval-connection-leans-on-how-the-qa-controller-calls-the-gateway) | Releasing the retrieval connection leans on how the QA Controller calls the Gateway | Backend API | Accepted |
 | [TD-45](#td-45--the-browser-timeout-releases-the-caller-without-aborting-the-request) | The browser timeout releases the caller without aborting the request | Frontend | Accepted |
 | [TD-46](#td-46--several-api-test-modules-no-longer-run-the-application-lifespan) | Several API test modules no longer run the application lifespan | Testing | Accepted |
+| [TD-47](#td-47--no-threshold-separates-the-evaluation-set) | No threshold separates the evaluation set | AI Chatbot Module | Open |
+| [TD-48](#td-48--the-evaluation-cannot-be-re-run-by-ci) | The evaluation cannot be re-run by CI | Testing | Accepted |
+| [TD-49](#td-49--the-feedback-upsert-has-only-run-against-sqlite) | The feedback upsert has only run against SQLite | Storage | Open |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -1045,6 +1048,23 @@ document, re-embed the difference) is perhaps thirty lines on top of what
 ON-41 already provides, and `DELETE /api/documents/{id}` in ON-16 has to
 call `forget_document` anyway, so the same ground gets walked again there.
 
+**Mitigation.** *7 December 2026, ON-16:* the delete walks that ground and
+chooses its order deliberately rather than inheriting one. It removes the
+vectors first, then the row (its sections cascade), then the stored file
+best-effort. The other order strands vectors permanently: nothing lists
+them, nothing can retry them, and the Retrieval Service goes on ranking
+them into its top five, where each one costs a slot and is then discarded
+for having no section row behind it. That cost was measured, not argued —
+with the vector removal taken out, a question aimed at a deleted document
+came back with **two** sections instead of five, three slots having gone
+to stranded vectors.
+
+So a Vector Database that is down costs a refused 500 and a document that
+is still listed, which Delete can be pressed on again. The docstring says
+that rather than claiming the two stores are atomic, because they are not
+and this entry is still open: the reconciliation command described above
+is still what would close it.
+
 ### TD-29 — An existing ChromaDB collection cannot be moved to cosine
 
 **Taken:** 17 November 2026, in ON-43 · **Status:** Accepted · **Ticket:** none
@@ -1130,6 +1150,25 @@ Paying it back is one command once there is credit: the sweep is a
 scratch script that uploads the handbook, runs all thirty evaluation
 questions and prints the separation table, and it belongs in the
 evaluation story (ON-23 / ON-24) along with the tuning itself.
+
+**Mitigation.** *7 December 2026, ON-24: paid back.* The threshold is now
+measured against the real provider — OpenAI `text-embedding-3-small` at
+1536 dimensions — over all thirty questions, and the sweep is a committed
+script (`scripts/run_evaluation.py`) rather than a scratch one, with the
+per-question scores and the reasoning in
+`docs/evaluation/results-2026-12-07.md`. `RELEVANCE_THRESHOLD` is 0.42.
+
+The measurement found something worse than a wrong-provider number. **At
+0.22 the threshold refused nothing at all**: the lowest score any of the
+thirty questions produced against the real embedder was 0.325, so every
+one of the ten questions the handbook does not answer reached the model.
+The setting the contracts rely on to skip the LLM below the threshold had
+no effect whatever in the configuration this project actually ships. At
+0.42 all twenty answerable questions still reach the model and five of
+the ten unanswerable ones are refused.
+
+This entry closes, and the overlap it predicted is confirmed rather than
+removed — see TD-47, which is the part that survives.
 
 ### TD-31 — A chat log does not record why it fell back
 
@@ -1657,3 +1696,122 @@ stopped finishing. The real fix is upstream of the tests: a bounded startup
 check or a connect timeout on the store probe, so an unreachable database
 fails fast instead of hanging. That is worth doing — a production start
 against a missing ChromaDB has the same shape — and it needs its own ticket.
+
+---
+
+### TD-47 — No threshold separates the evaluation set
+
+**Taken:** 7 December 2026, in ON-24 · **Status:** Open · **Ticket:** ON-24
+
+**What.** The relevance threshold exists so the QA Controller can skip the
+LLM when nothing retrieved is close enough to the question. Measured over
+the thirty-question evaluation set against the real embedder, **no value
+of it does that job cleanly.** The two score distributions overlap:
+answerable questions score 0.425 to 0.771, the ten the handbook does not
+answer score 0.325 to 0.580, and the highest unanswerable question
+outscores five of the twenty answerable ones. At the shipped 0.42, all
+twenty answerable questions reach the model and five of the ten
+unanswerable ones reach it too.
+
+**Why.** The overlap is a property of the corpus and the embedding model,
+not of the number. An unanswerable question in this set is unanswerable
+because the handbook has a deliberate gap *near* the subject — "can I take
+a sabbatical after five years" against a handbook with an unpaid-leave
+section — so the closest section really is topically close, and a cosine
+similarity cannot tell "about this subject" from "answers this question".
+The best routing any threshold achieves is 27 of 30, bought by refusing
+two real questions, which is the wrong trade: a refused real question is a
+visible failure to an employee, while an unanswerable one that gets
+through still has the Gateway behind it.
+
+**Impact.** The threshold is one of two defences and it is the weaker.
+Measured at 0.42: of the five unanswerable questions that clear it, the
+LLM Gateway's output check declined four — the model returned no usable
+answer or no verifiable citation — and **one got through both**. EVAL-29,
+"Can I take a sabbatical after five years of service?", came back as: *"Yes,
+you may take unpaid leave of up to 30 days after five years of service…"*
+citing 4.7 UNPAID LEAVE, a real section which says nothing about
+sabbaticals or five years. Neither word appears anywhere in the corpus.
+That is the invented policy this whole design exists to prevent, reached
+through both defences, once in thirty questions.
+
+Under the Mock LLM the second defence does not engage at all: it cites
+whatever it is handed, so all five got through.
+
+**Mitigation.** The number is chosen to refuse no real question, so the
+failure mode is "answers something it should have declined" rather than
+"declines something it should have answered" — and the second is worse for
+an employee who then has no answer and no reason. The evidence is written
+up per question in `docs/evaluation/results-2026-12-07.md`, EVAL-29 quoted
+in full, so nobody has to rediscover it.
+
+What would actually close it is not a better threshold. The candidates are
+a check that the retrieved sections contain the question's key terms
+before the model is asked, or asking the model to judge whether the
+sections answer the question as a separate step from answering it — both
+design changes that need agreement rather than tuning. ON-34 writes this
+up; it is the most important single result of the evaluation.
+
+---
+
+### TD-48 — The evaluation cannot be re-run by CI
+
+**Taken:** 7 December 2026, in ON-24 · **Status:** Accepted · **Ticket:** ON-24
+
+**What.** `scripts/run_evaluation.py` needs the Embedding API key, both
+databases, the indexed handbook and a local model holding `qwen3:8b` in
+VRAM. No GitHub runner has any of those, so the measurement behind the
+shipped threshold is evidence rather than a test, and nothing notices if
+it goes stale.
+
+**Why.** The same reason as TD-37 for the alpha smoke test: a version that
+ran against the mock providers would pass without measuring the thing the
+script exists to measure, since the whole point is the real embedder's
+score distribution.
+
+**Impact.** Change `EMBEDDING_MODEL` and the threshold silently becomes a
+number for a distribution the system no longer has — which is exactly what
+happened between ON-46 and ON-24, and cost a setting that refused nothing
+for three weeks without a single test failing. The script's logic is
+covered by 47 tests against fixed inputs, so a change that breaks the
+sweep is caught; a change that invalidates the measurement is not.
+
+**Mitigation.** `backend/tests/test_config.py` pins the threshold literal
+and its docstring names the model and the date it was measured against, so
+a reader who changes the embedding model has the question put in front of
+them at the one place they would edit. The raw per-question records are
+committed as `docs/evaluation/results-2026-12-07.json`, so `--replay` can
+re-derive the sweep without the network. Re-running it properly is one
+command on a machine with the stack up, and it belongs with any change to
+`EMBEDDING_MODEL` or the handbook.
+
+---
+
+### TD-49 — The feedback upsert has only run against SQLite
+
+**Taken:** 7 December 2026, in ON-19 · **Status:** Open · **Ticket:** ON-19
+
+**What.** `POST /api/chat/feedback` relies on the `one_rating_per_user`
+unique constraint on `(chat_log_id, user_id)`: a second rating from the
+same person updates the first rather than being refused or duplicated.
+Every test of that path runs against the suite's in-memory SQLite. The six
+PostgreSQL integration tests are deselected as usual (TD-04), so the
+behaviour has never been exercised against the database that ships.
+
+**Why.** The unit suite runs without Docker by design, which is what keeps
+it usable for a teammate without the stack and fast enough to run on every
+change. Writing a Postgres-only test for this one endpoint would make it
+the only endpoint with that requirement.
+
+**Impact.** Narrow but real. SQLite and PostgreSQL differ in how a
+conflicting insert reports itself and in what state the transaction is
+left in afterwards, so an upsert that reads correctly on one can raise on
+the other. The visible failure would be an employee pressing the other
+thumb and getting an error instead of a changed verdict — not data loss,
+and not on the answer path.
+
+**Mitigation.** The write goes through the Logging Service rather than the
+endpoint, so there is one implementation to check rather than one per
+caller. Closing it is a case in the existing opt-in integration set, which
+already has Postgres available when it runs — perhaps fifteen lines, and it
+belongs with the next thing that touches `backend/tests/test_connections.py`.
