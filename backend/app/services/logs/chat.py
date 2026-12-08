@@ -1,9 +1,18 @@
-"""Saving a chat to the Main Database (ON-47, step 9).
+"""Saving a chat and its rating to the Main Database (ON-47, ON-19).
 
-The Logging Service's first half. The contracts give it one line -
-"Saves chats and feedback for manual review" - and have it "called by the
-Chat API for feedback and by the QA Controller to save the chat (step
-9)". Feedback is the Feedback epic; this is the chat.
+The Logging Service. The contracts give it one line - "Saves chats and
+feedback for manual review" - and have it "called by the Chat API for
+feedback and by the QA Controller to save the chat (step 9)". Both halves
+are here: `save_chat` is step 9, `save_feedback` is ON-19.
+
+Feedback is not a training signal
+---------------------------------
+The contracts' own check table says it: "Feedback - logged for manual
+review, not used for automatic retraining." Nothing in this module reads a
+rating back, and nothing anywhere else may: a thumbs-down that quietly
+moved the relevance threshold, reordered retrieval or changed the prompt
+would make the assistant's answers depend on who had voted on them, with
+no record of why it changed. The table is read by a person.
 
 Why a saved chat matters more than an audit trail
 -------------------------------------------------
@@ -40,12 +49,38 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import ChatLog
+from app.db.models import RATINGS, ChatLog, Feedback
 from app.services.llm.gateway import Citation
 
 logger = logging.getLogger(__name__)
+
+
+class NoSuchAnswer(LookupError):
+    """No chat log with that id belongs to this person.
+
+    One error for "it does not exist" and "it is not yours" on purpose.
+    Telling the difference apart is telling somebody which ids are real.
+
+    The Escalation Service raises a class of the same name for the same
+    reason, and the two are deliberately separate rather than shared: the
+    contracts have components talk only through their own interfaces, and
+    the Logging Service importing the Escalation Service's errors would be
+    a dependency between two services that have nothing else to say to
+    each other.
+    """
+
+
+class UnknownRating(ValueError):
+    """A rating that is neither thumbs up nor thumbs down.
+
+    The column refuses a third value too - `RATINGS` is a check
+    constraint - but that refusal arrives as a database integrity error
+    at flush time, which is a 500 rather than the 422 a bad field
+    deserves. This is the same rule, stated where a caller can act on it.
+    """
 
 
 def citation_rows(citations: list[Citation]) -> list[dict[str, Any]]:
@@ -102,4 +137,85 @@ def save_chat(
     return chat_log
 
 
-__all__ = ["citation_rows", "save_chat"]
+def save_feedback(session: Session, user_id: int, chat_log_id: int, rating: str) -> Feedback:
+    """Record one person's verdict on one answer, and return the saved row (ON-19).
+
+    Flushes rather than commits, for the reason `save_chat` gives: the
+    endpoint that asked for this owns the transaction.
+
+    Sending a rating again changes it
+    ---------------------------------
+    `feedback` carries a unique constraint on `(chat_log_id, user_id)`
+    named `one_rating_per_user`, whose comment reads "One verdict per
+    person per answer; sending it again changes it." So a second rating
+    updates the first rather than being refused or stored twice - an
+    employee who pressed the wrong thumb and corrected it has one verdict
+    on record, which is the number of opinions they have.
+
+    Whose answer it is
+    ------------------
+    Auth Check guards routes, not rows (TD-21), so whether this answer
+    belongs to the person rating it is this layer's question. Without it
+    anybody could vote on a colleague's conversation, and the one person
+    whose opinion of an answer is worth reading is the person who asked
+    the question.
+
+    Nothing here feeds back into the assistant
+    ------------------------------------------
+    The row is written and never read by the system - see the module
+    docstring. If a future change wants a rating to influence retrieval,
+    the prompt or the threshold, that is a change to what the contracts
+    say this table is for, and it is not a refactor.
+    """
+    if rating not in RATINGS:
+        raise UnknownRating(f"A rating is one of {', '.join(RATINGS)}.")
+
+    chat_log = session.get(ChatLog, chat_log_id)
+    if chat_log is None or chat_log.user_id != user_id:
+        logger.info("user %s tried to rate chat log %s", user_id, chat_log_id)
+        raise NoSuchAnswer("That answer could not be found.")
+
+    existing = session.scalars(
+        select(Feedback).where(
+            Feedback.chat_log_id == chat_log_id,
+            Feedback.user_id == user_id,
+        )
+    ).one_or_none()
+
+    if existing is not None:
+        # Assigned whether or not it differs. Skipping an unchanged write
+        # would save nothing a caller can measure and would make "the same
+        # thumb twice" a different path from "the other thumb", which is
+        # one more path than this has behaviour for.
+        existing.rating = rating
+        session.flush()
+        logger.info(
+            "feedback %s on chat log %s by user %s is now %s",
+            existing.id,
+            chat_log_id,
+            user_id,
+            rating,
+        )
+        return existing
+
+    feedback = Feedback(chat_log_id=chat_log_id, user_id=user_id, rating=rating)
+    session.add(feedback)
+    session.flush()
+
+    logger.info(
+        "saved feedback %s on chat log %s by user %s (%s)",
+        feedback.id,
+        chat_log_id,
+        user_id,
+        rating,
+    )
+    return feedback
+
+
+__all__ = [
+    "NoSuchAnswer",
+    "UnknownRating",
+    "citation_rows",
+    "save_chat",
+    "save_feedback",
+]
