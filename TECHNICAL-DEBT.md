@@ -69,9 +69,8 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-50](#td-50--an-escalation-row-is-shape-checked-in-the-page-not-in-the-api-client) | An escalation row is shape-checked in the page, not in the API client | Frontend | Open |
 | [TD-51](#td-51--the-row-id-bound-sits-in-auth-check-rather-than-beside-its-columns) | The row id bound sits in Auth Check rather than beside its columns | Backend API | Accepted |
 | [TD-52](#td-52--one-refused-request-draws-an-error-in-every-tile-it-feeds) | One refused request draws an error in every tile it feeds | Frontend | Accepted |
-| [TD-53](#td-53--the-chat-transcript-is-not-its-own-scrollport) | The chat transcript is not its own scrollport | Frontend | Open |
-| [TD-54](#td-54--a-recovered-dashboard-tile-drops-the-keyboard) | A recovered dashboard tile drops the keyboard | Frontend | Open |
-| [TD-55](#td-55--the-rails-identity-block-sits-outside-a-landmark) | The rail's identity block sits outside a landmark | Frontend | Accepted |
+| [TD-53](#td-53--a-recovered-dashboard-tile-drops-the-keyboard) | A recovered dashboard tile drops the keyboard | Frontend | Open |
+| [TD-54](#td-54--the-rails-identity-block-sits-outside-a-landmark) | The rail's identity block sits outside a landmark | Frontend | Accepted |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -1916,41 +1915,7 @@ during ON-67, which is the pass that puts eyes on every page.
 
 ---
 
-### TD-53 — The chat transcript is not its own scrollport
-
-**Taken:** 7 December 2026, in ON-67 · **Status:** Open · **Ticket:** ON-67
-
-**What.** ON-67 asks that "on phone the chat composer stays pinned to the
-bottom and the message list scrolls on its own". The composer is pinned,
-with `position: sticky`. The message list does not scroll on its own: the
-scroll container is the shell's content area, `.shell__content`, which
-carries the `overflow-y: auto`, so the transcript scrolls as part of that
-and the composer is pulled to the bottom edge of the viewport rather than
-of a list with its own bar.
-
-**Why.** Giving the transcript its own scrollport means the shell stops
-owning the page's scrolling, which changes every other page's layout at the
-same time — the shell is one element and all five pages render inside it.
-That is a shell change in a pass that was split into a shell lane and a
-pages lane precisely so the two could run at once, and the composer being
-pinned is the half that makes the page usable on a phone.
-
-**Impact.** Small and only on a phone. What an employee gets is a composer
-that stays put while the page scrolls under it, which is the behaviour the
-requirement is about. What they do not get is a transcript that scrolls
-independently of the rest of the page — in practice there is nothing else
-on the page to scroll past, so the difference is almost invisible until a
-page grows a header that should stay put too.
-
-**Mitigation.** The stylesheet says exactly this rather than claiming the
-requirement is met: the comment on `.chat__composer` names the scroll
-container and spells out what `sticky` does and does not achieve. Closing
-it is a nested scrollport on the transcript plus the shell giving up
-`overflow-y`, and it belongs with whatever next changes the shell's layout.
-
----
-
-### TD-54 — A recovered dashboard tile drops the keyboard
+### TD-53 — A recovered dashboard tile drops the keyboard
 
 **Taken:** 7 December 2026, in ON-67 · **Status:** Open · **Ticket:** ON-67
 
@@ -1981,7 +1946,7 @@ layout down as the thing to look at; this belongs with it.
 
 ---
 
-### TD-55 — The rail's identity block sits outside a landmark
+### TD-54 — The rail's identity block sits outside a landmark
 
 **Taken:** 7 December 2026, in ON-67 · **Status:** Accepted · **Ticket:** ON-67
 

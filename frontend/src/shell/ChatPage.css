@@ -15,10 +15,65 @@
  * in a media query's feature value.
  */
 
+/*
+ * The phone's layout: a region that scrolls, above a composer that does
+ * not move.
+ *
+ * ON-67 asks that "on phone the chat composer stays pinned to the bottom
+ * and the message list scrolls on its own". `position: sticky` on the
+ * composer, which is what this page had, delivers the first half and not
+ * the second: the scroll container is then `.shell__content`, so the
+ * whole page scrolls and the composer is merely pulled up to the bottom
+ * edge of it, painting over the end of the transcript rather than
+ * sitting below a list that ends above it.
+ *
+ * `height: 100%` is available here because `.shell__content` is a flex
+ * item with a definite height, so this page can fill it and hand the
+ * overflow to `.chat__scroll`. Nothing outside this file changes, which
+ * is what the first attempt at this assumed was impossible.
+ */
 .chat {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  height: 100%;
+}
+
+/*
+ * The scrollport: everything above the composer.
+ *
+ * `min-height: 0` is the whole trick. A flex item's automatic minimum
+ * size is its content, so without this the region is as tall as the
+ * transcript, nothing overflows it, and `.shell__content` goes straight
+ * back to doing the scrolling - green rules describing a page that
+ * behaves exactly as it did before.
+ */
+.chat__scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/*
+ * Released at 640px, with the composer below.
+ *
+ * From a tablet up the content area is tall enough that a question and
+ * one answer fit without scrolling, and the page then scrolls as one -
+ * which is what the other four pages do, and what a nested scrollport
+ * inside a short page would get in the way of.
+ */
+@media (min-width: 640px) {
+  .chat {
+    height: auto;
+  }
+
+  .chat__scroll {
+    flex: initial;
+    overflow-y: visible;
+  }
 }
 
 /*
@@ -134,51 +189,20 @@
 }
 
 /*
- * The composer, kept on screen while the transcript scrolls under it.
+ * The composer, which does not move.
  *
- * ON-67 names this: on a phone a composer that scrolls away with the
- * transcript means typing a question starts with scrolling to the end of
- * the answers, which is most of what makes the page unusable on a phone.
+ * No `position: sticky` any more, and that is the point: it is a flex
+ * item outside `.chat__scroll`, so on a phone it sits below a region
+ * that scrolls instead of floating over a page that does. `flex: none`
+ * because a flex item's default `flex-shrink: 1` would let a long
+ * question's textarea be squeezed as the transcript grows.
  *
- * **It is `position: sticky`, and what that does is worth stating
- * exactly.** The scroll container is the shell's content area, not this
- * page - `.shell__content` is what carries `overflow-y: auto`. So the
- * transcript is not its own scrollport: it scrolls as part of that one,
- * and the composer is pulled up to sit at the bottom edge of it
- * whenever its own place in the flow is further down than that. The
- * effect a reader sees is the one asked for - the composer is always on
- * screen at the bottom and the answers move behind it - but "the message
- * list scrolls on its own" is true of the content area rather than of
- * the list element.
- *
- * Making the list a scrollport in its own right would mean
- * `.shell__content` becoming a flex column so this page could fill its
- * height, and that file belongs to the other half of ON-67. Sticky gets
- * the behaviour with no change outside this page.
- *
- * The background is Card's own `--surface-1`, which it already sets, so
- * the transcript does not show through the text as it passes underneath.
- * `z-index` is needed because without it the turns above paint over a
- * sticky sibling that comes later in the DOM.
+ * It needs no `z-index` now either. That was there because a sticky
+ * element later in the DOM was painted over by the turns above it;
+ * nothing overlaps anything here.
  */
 .chat__composer {
-  position: sticky;
-  inset-block-end: 0;
-  z-index: 1;
-}
-
-/*
- * Released at 640px.
- *
- * On a tablet and up the content area is tall enough that a question and
- * one answer fit without scrolling, and a panel pinned to the bottom of
- * a long page then covers the end of the transcript instead of helping
- * reach it.
- */
-@media (min-width: 640px) {
-  .chat__composer {
-    position: static;
-  }
+  flex: none;
 }
 
 /* --- Send to HR (ON-20) --- */

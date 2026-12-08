@@ -403,15 +403,21 @@ it('sends on Enter and does not send on Shift+Enter', async () => {
  * choice.** jsdom has no layout: every element reports zero by zero, it
  * runs no media query, and `getComputedStyle` will not resolve a class
  * to a declaration from a stylesheet the test never loaded. So there is
- * no way here to measure that the composer is at the bottom of a 375px
- * viewport. What is checked is that the rule saying so is present and
- * scoped the way it is meant to be - and separately, through the DOM,
- * that the composer is still the last thing on the page, because a
- * sticky element that moved earlier in the flow would be pinned above
- * the answers rather than below them.
+ * no way here to measure that the composer is at the bottom of a 390px
+ * viewport. What is checked is that the rules saying so are present and
+ * scoped the way they are meant to be - and separately, through the DOM,
+ * that the composer is still the last thing on the page, below the
+ * region that scrolls.
  *
- * Whether it looks right at 375px is unverified. Nobody has opened a
- * browser at any width during this work.
+ * It was measured in a browser on 7 December 2026, which is how the
+ * mechanism these now describe came to replace the one they used to. At
+ * 390px the region above the composer scrolls 292px on its own, the
+ * shell does not scroll at all, and the composer's bottom edge stays at
+ * 828px at every scroll position. The previous `position: sticky` kept
+ * the composer on screen but left `.shell__content` doing the
+ * scrolling, so the composer painted over the end of the transcript
+ * instead of sitting below it - half of what ON-67 asks for, and these
+ * tests were green for it.
  */
 describe('on a phone', () => {
   async function chatCss(): Promise<string> {
@@ -429,35 +435,47 @@ describe('on a phone', () => {
     return found[1]
   }
 
-  it('pins the composer to the bottom, outside any media query', async () => {
+  it('gives the region above the composer its own scrollport, outside any media query', async () => {
     const css = await chatCss()
-    // Mobile-first: the pin is the unqualified rule, so it applies at
-    // the narrowest width without a query having to match.
+    // Mobile-first: the phone's layout is the unqualified rule, so it
+    // applies at the narrowest width without a query having to match.
     const unqualified = css.replace(/\/\*[\s\S]*?\*\//g, '').split('@media')[0]
 
-    expect(unqualified).toMatch(/\.chat__composer\s*\{[^}]*position:\s*sticky/)
-    expect(block(css, '.chat__composer')).toMatch(/inset-block-end:\s*0/)
-    // Without a stacking context it is painted under the turns above it,
-    // which come later in the DOM.
-    expect(block(css, '.chat__composer')).toMatch(/z-index:/)
+    // The page fills the content area, so the overflow is the
+    // scrollport's to deal with rather than the shell's.
+    expect(unqualified).toMatch(/\.chat\s*\{[^}]*height:\s*100%/)
+    expect(unqualified).toMatch(/\.chat__scroll\s*\{[^}]*overflow-y:\s*auto/)
+
+    // `min-height: 0` is the whole trick, and the reason it is asserted
+    // on its own: a flex item's automatic minimum size is its content,
+    // so without it the region is as tall as the transcript, nothing
+    // overflows it, and `.shell__content` quietly goes back to doing the
+    // scrolling - with every other assertion here still green.
+    expect(block(css, '.chat__scroll')).toMatch(/min-height:\s*0/)
+    expect(block(css, '.chat__scroll')).toMatch(/flex:\s*1/)
+
+    // And the composer keeps its height as the transcript grows, rather
+    // than being squeezed by the default `flex-shrink: 1`.
+    expect(block(css, '.chat__composer')).toMatch(/flex:\s*none/)
   })
 
-  it('releases the pin at the agreed tablet width and no other', async () => {
+  it('releases the scrollport at the agreed tablet width and no other', async () => {
     const css = (await chatCss()).replace(/\/\*[\s\S]*?\*\//g, '')
     // The query that turns it off, and the width it turns off at: 640px
     // is the width both halves of ON-67 use for "no longer a phone".
+    // From there up the page scrolls as one, like the other four.
+    expect(css).toMatch(/@media \(min-width: 640px\) \{[\s\S]*?\.chat \{\s*height: auto;/)
     expect(css).toMatch(
-      /@media \(min-width: 640px\) \{\s*\.chat__composer \{\s*position: static;/,
+      /@media \(min-width: 640px\) \{[\s\S]*?\.chat__scroll \{[\s\S]*?overflow-y: visible;/,
     )
     expect(css).not.toMatch(/max-width/)
   })
 
   it('leaves the composer last in the document, where sticky puts it on screen', async () => {
-    // The DOM half, which is testable. `position: sticky` does not move
-    // an element in the flow - it offsets where it paints - so a
-    // composer that was moved above the transcript would be pinned to
-    // the bottom of the screen and still be read, and tabbed to, before
-    // the answers it belongs under.
+    // The DOM half, which is testable. The composer is a sibling of the
+    // scrolling region, so a composer moved above it would be read, and
+    // tabbed to, before the answers it belongs under - and would take
+    // the top of the screen rather than the bottom.
     open()
     await ask()
     await screen.findByText(ANSWERED.answer)
