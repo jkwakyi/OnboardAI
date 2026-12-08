@@ -69,6 +69,9 @@ See [How to add an entry](#how-to-add-an-entry).
 | [TD-50](#td-50--an-escalation-row-is-shape-checked-in-the-page-not-in-the-api-client) | An escalation row is shape-checked in the page, not in the API client | Frontend | Open |
 | [TD-51](#td-51--the-row-id-bound-sits-in-auth-check-rather-than-beside-its-columns) | The row id bound sits in Auth Check rather than beside its columns | Backend API | Accepted |
 | [TD-52](#td-52--one-refused-request-draws-an-error-in-every-tile-it-feeds) | One refused request draws an error in every tile it feeds | Frontend | Accepted |
+| [TD-53](#td-53--the-chat-transcript-is-not-its-own-scrollport) | The chat transcript is not its own scrollport | Frontend | Open |
+| [TD-54](#td-54--a-recovered-dashboard-tile-drops-the-keyboard) | A recovered dashboard tile drops the keyboard | Frontend | Open |
+| [TD-55](#td-55--the-rails-identity-block-sits-outside-a-landmark) | The rail's identity block sits outside a landmark | Frontend | Accepted |
 
 Status is **Open** (we intend to pay it back), **Accepted** (we have decided
 to live with it, and the entry says why), or **Mitigated** (paid back; kept
@@ -1910,3 +1913,100 @@ than one ambiguous blob. If it reads badly in front of a real person, the
 fix is a per-source error that still leaves each tile in its own error
 state — a layout change rather than a behaviour one. It is worth looking at
 during ON-67, which is the pass that puts eyes on every page.
+
+---
+
+### TD-53 — The chat transcript is not its own scrollport
+
+**Taken:** 7 December 2026, in ON-67 · **Status:** Open · **Ticket:** ON-67
+
+**What.** ON-67 asks that "on phone the chat composer stays pinned to the
+bottom and the message list scrolls on its own". The composer is pinned,
+with `position: sticky`. The message list does not scroll on its own: the
+scroll container is the shell's content area, `.shell__content`, which
+carries the `overflow-y: auto`, so the transcript scrolls as part of that
+and the composer is pulled to the bottom edge of the viewport rather than
+of a list with its own bar.
+
+**Why.** Giving the transcript its own scrollport means the shell stops
+owning the page's scrolling, which changes every other page's layout at the
+same time — the shell is one element and all five pages render inside it.
+That is a shell change in a pass that was split into a shell lane and a
+pages lane precisely so the two could run at once, and the composer being
+pinned is the half that makes the page usable on a phone.
+
+**Impact.** Small and only on a phone. What an employee gets is a composer
+that stays put while the page scrolls under it, which is the behaviour the
+requirement is about. What they do not get is a transcript that scrolls
+independently of the rest of the page — in practice there is nothing else
+on the page to scroll past, so the difference is almost invisible until a
+page grows a header that should stay put too.
+
+**Mitigation.** The stylesheet says exactly this rather than claiming the
+requirement is met: the comment on `.chat__composer` names the scroll
+container and spells out what `sticky` does and does not achieve. Closing
+it is a nested scrollport on the transcript plus the shell giving up
+`overflow-y`, and it belongs with whatever next changes the shell's layout.
+
+---
+
+### TD-54 — A recovered dashboard tile drops the keyboard
+
+**Taken:** 7 December 2026, in ON-67 · **Status:** Open · **Ticket:** ON-67
+
+**What.** A dashboard tile whose source failed shows an error card with a
+"Try again" button. When the retry succeeds the card is replaced by the
+count — and the button the keyboard was on goes with it. Nothing moves
+focus, so the browser leaves it on `<body>` and the next Tab starts the
+page again at the skip link.
+
+**Why.** It is the same shape as the delete that *was* fixed on the
+Documents page, where focus moves to a heading that survives the action.
+Here there is no obvious survivor: what replaces the error card is the
+number the person asked for, and a stat tile carries no control. Choosing a
+target means deciding what a tile is made of, which is a change to the
+dashboard rather than to how it reflows.
+
+**Impact.** A keyboard or screen-reader user who retries a failed tile
+loses their place and tabs from the top of the page. It needs a failure
+first, so most people never meet it.
+
+**Mitigation.** `DashboardPage.test.tsx` carries a test named "drops the
+keyboard when a retried tile recovers, which is unfixed" that asserts the
+behaviour as it is, with the reasoning above written into it. It is not a
+test that something is correct — it is what stops the behaviour being
+rediscovered from scratch, and it fails the day somebody fixes it, which is
+the right moment to delete it. TD-52 already has the dashboard's error
+layout down as the thing to look at; this belongs with it.
+
+---
+
+### TD-55 — The rail's identity block sits outside a landmark
+
+**Taken:** 7 December 2026, in ON-67 · **Status:** Accepted · **Ticket:** ON-67
+
+**What.** The one accessibility violation ON-67 does not fix, recorded here
+because the ticket asks for exceptions to be recorded with a reason. axe's
+`region` rule, impact moderate: all page content should be inside a
+landmark. The signed-in person's name and role in the navigation rail
+(`.rail__name`, `.rail__who`) are not.
+
+**Why.** They are a label for the rail rather than content of it, and the
+alternatives are each worse than the finding. Wrapping them in their own
+landmark adds a region a screen-reader user has to skip on every page.
+Moving them inside the `navigation` landmark makes them part of the list of
+places to go, which they are not. Putting them in the top bar is a visual
+change the ON-63 design does not call for.
+
+**Impact.** A screen-reader user navigating by landmark does not reach the
+name and role that way; they are still read in document order, still
+labelled, and still announced. Nothing else on any of the five pages
+reports a violation.
+
+**Mitigation.** The exception is an allowlist of one entry in
+`accessibility.test.tsx`, matched on **both** the rule id and the target
+selector — `{ rule: 'region', target: '.rail__name' }`. Matching the rule
+alone would excuse a `region` violation anywhere, including a new one on a
+page added later, which is how a recorded exception becomes a blanket one.
+Closing it properly is a design decision about where identity belongs in
+the shell, not a markup fix.

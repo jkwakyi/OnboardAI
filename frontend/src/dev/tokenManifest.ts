@@ -111,11 +111,12 @@ export const TOKEN_GROUPS: TokenGroup[] = [
   },
   {
     title: 'Controls',
-    note: 'The two heights a button, input or select is drawn at.',
+    note: 'The two heights a button, input or select is drawn at, and the floor under a finger.',
     preview: 'space',
     tokens: [
       '--control-height-sm',
       '--control-height-md',
+      '--touch-target-min',
       '--icon-size-sm',
       '--icon-size-md',
     ],

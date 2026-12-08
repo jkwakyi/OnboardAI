@@ -1057,6 +1057,56 @@ describe('reflow', () => {
   })
 
   /**
+   * The widths are not the requirement. What the queries *do* is.
+   *
+   * The test above scans which breakpoints exist and says nothing about
+   * what happens at them, and on its own that was enough to let the
+   * defect this ticket exists to fix sit there unnoticed: a reviewer
+   * restored `grid-template-columns: repeat(auto-fit, minmax(25%, 1fr))`
+   * on the tile grid - a percentage floor, which keeps four narrow
+   * columns on a phone instead of reflowing to one - and all 790 tests
+   * stayed green. `25%` carries no length unit, so even the no-hardcoded
+   * sizes scan saw nothing.
+   *
+   * These stylesheets are mobile-first and `min-width` only, so the base
+   * rule *is* the phone rule. Asserting it is asserting the reflow.
+   *
+   * jsdom has no layout: it applies no media query and reports every
+   * element as zero by zero, so nothing here can prove the page renders
+   * in one column. What it can prove is that the stylesheet says so,
+   * which is the difference between a rule that is written and a rule
+   * nobody checked. Seeing it is the browser pass, recorded separately.
+   */
+  it('declares one column on the phone, not a fraction of the viewport', async () => {
+    const COMMENTS = /\/\*[\s\S]*?\*\//g
+    const MEDIA_BLOCKS = /@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g
+
+    /** A selector's declarations outside every media query. */
+    const baseRule = (css: string, selector: string): string => {
+      const outsideQueries = css.replace(COMMENTS, '').replace(MEDIA_BLOCKS, '')
+      const match = new RegExp(`\\${selector}\\s*\\{([^}]*)\\}`).exec(outsideQueries)
+      expect(match, `${selector} has no rule outside a media query`).not.toBeNull()
+      return match?.[1] ?? ''
+    }
+
+    const dashboard = await readPageStylesheet('DashboardPage.css')
+    const tiles = baseRule(dashboard, '.dashboard__tiles')
+
+    // One column, written as one column. A `repeat()` of any kind is a
+    // multi-column grid, and a percentage or viewport floor inside one is
+    // the specific shape that does not collapse on a narrow screen.
+    expect(tiles).toMatch(/grid-template-columns:\s*1fr\s*;/)
+    expect(tiles, 'a repeat() on the phone is more than one column').not.toMatch(/repeat\s*\(/)
+    expect(tiles, 'a percentage floor keeps narrow columns on a phone').not.toMatch(/minmax\s*\(\s*\d/)
+
+    // The wider layouts are where more than one column belongs, so the
+    // assertions above are about the base rule only - and this confirms
+    // the widening really happens, or "one column" would just be the
+    // whole story at every width.
+    expect(dashboard.replace(COMMENTS, '')).toMatch(/@media[^{]*640px[\s\S]*?repeat\s*\(\s*2/)
+  })
+
+  /**
    * Every page floors its controls at the phone's touch target.
    *
    * **This asserts the rule, not the rendered size, and the difference
