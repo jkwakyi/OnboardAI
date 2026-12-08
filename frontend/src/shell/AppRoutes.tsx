@@ -17,6 +17,7 @@ import type { ReactNode } from 'react'
 
 import AppShell from './AppShell'
 import ChatPage from './ChatPage'
+import DashboardPage from './DashboardPage'
 import DocumentsPage from './DocumentsPage'
 import InboxPage from './InboxPage'
 import LoginPage from './LoginPage'
@@ -41,6 +42,7 @@ import { DEFAULT_PATH, LOGIN_PATH, ROUTES } from './navigation'
 const PAGES: Record<string, ReactNode> = {
   '/chat': <ChatPage />,
   '/documents': <DocumentsPage />,
+  '/home': <DashboardPage />,
   '/inbox': <InboxPage />,
 }
 
