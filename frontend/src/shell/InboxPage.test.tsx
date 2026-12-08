@@ -380,6 +380,58 @@ it('sends the reply to the escalation being answered', async () => {
   expect(JSON.parse(init.body as string)).toEqual({ hr_reply: 'Yes, ten days.' })
 })
 
+it('can be answered from the keyboard alone', async () => {
+  // ON-67: every action on the page reachable and operable without a
+  // mouse. Tab reaches the reply box, typing enables Resolve, Tab
+  // reaches it, and Enter presses it - which is a real `<button>`
+  // doing a real submit, not a `div` with an onClick that would look
+  // identical in the two tests above.
+  open()
+  await screen.findByText('Am I paid for jury duty?')
+  fetchMock.mockImplementationOnce(async () =>
+    jsonResponse({ ...WAITING, status: 'resolved', hr_reply: 'Yes, ten days.' }),
+  )
+
+  const user = userEvent.setup()
+  replyBox().focus()
+  await user.keyboard('Yes, ten days.')
+
+  await user.tab()
+  expect(resolveButton()).toHaveFocus()
+  await user.keyboard('{Enter}')
+
+  await waitFor(() => {
+    expect(requests('PATCH')).toHaveLength(1)
+  })
+  expect(JSON.parse(requests('PATCH')[0][1].body as string)).toEqual({
+    hr_reply: 'Yes, ten days.',
+  })
+  // And the keyboard was not the only thing that worked: the reply is
+  // saved, so the card shows it.
+  expect(await screen.findByText('Yes, ten days.')).toBeInTheDocument()
+})
+
+it('does not offer Resolve as a tab stop until there is something to send', async () => {
+  // The button is rendered throughout and disabled while the draft is
+  // empty, which is what keeps a blank reply - indistinguishable to the
+  // employee from no reply at all - out of the server. Disabled also
+  // takes it out of the tab order, so Tab from the empty box leaves the
+  // card rather than stopping on a control that cannot be pressed.
+  open()
+  await screen.findByText('Am I paid for jury duty?')
+
+  const user = userEvent.setup()
+  expect(resolveButton()).toBeDisabled()
+  replyBox().focus()
+  await user.tab()
+  expect(resolveButton()).not.toHaveFocus()
+
+  replyBox().focus()
+  await user.keyboard('Yes.')
+  await user.tab()
+  expect(resolveButton()).toHaveFocus()
+})
+
 it('sends the reply without the space around it', async () => {
   open()
   await screen.findByText('Am I paid for jury duty?')

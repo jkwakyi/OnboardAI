@@ -1,5 +1,16 @@
 /*
- * The login page (ON-65's placeholder for ON-38).
+ * The login page (ON-38, reflowed in ON-67).
+ *
+ * **Mobile-first, and only two widths in the whole file.** The rules
+ * outside a media query are the phone's and the queries add back what a
+ * wider screen can afford. Written with `min-width` only on purpose: a
+ * `max-width: 639px` next to a `min-width: 640px` leaves 639.5px
+ * matching neither, and a browser on a fractional device pixel ratio
+ * really does report a width like that. 640px and 1024px are the two
+ * widths ON-67 fixes for both halves of the work.
+ *
+ * Tokens only - every value here is a variable from ON-63, and
+ * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
  */
 
 .login {
@@ -30,14 +41,51 @@
   font-size: var(--text-sm);
 }
 
-.login__note {
-  color: var(--text-muted);
+/*
+ * What went wrong with signing in.
+ *
+ * The page has set this class since ON-38 and nothing styled it, so a
+ * refused password was drawn in body text, the same as the tagline above
+ * it. `role="alert"` meant it was announced, so the gap was invisible to
+ * the one test that would have caught it and to anybody not looking at
+ * the screen. Red *and* the only red thing in the panel: colour is not
+ * the only signal, because the sentence says what happened.
+ */
+.login__problem {
+  color: var(--danger);
   font-size: var(--text-sm);
+  line-height: var(--line-height-body);
 }
 
-.login__roles {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  align-items: stretch;
+/*
+ * The phone's touch target.
+ *
+ * `--control-height-md` draws the Sign in button at 40px, which is under
+ * the 44px ON-67 asks for on a phone. `min-height` rather than `height`
+ * so it only ever grows the control, and `:where()` so this does not
+ * raise the specificity of Button's own rules - a disabled or loading
+ * button still wins its colours from `Button.css`.
+ *
+ * It is lifted again at 640px: 44px is the phone minimum, not a new
+ * height for the design everywhere.
+ *
+ * **`--touch-target-min` is not declared yet, so this does nothing
+ * today.** 44px is a design value and belongs in `tokens.css` with every
+ * other length, and that file is the shell half of ON-67's; the token is
+ * reported to it as `--touch-target-min: 2.75rem`. Until it lands, a
+ * `var()` with no value and no fallback makes the declaration invalid at
+ * computed-value time, which drops it and leaves `min-height` at its
+ * initial `auto` - so the button keeps its 40px and nothing else in this
+ * rule is affected. A literal `2.75rem` here instead would be a
+ * measurement in a shipped stylesheet, which `noHardcodedSizes` refuses
+ * for good reason.
+ */
+.login :where(.oa-button) {
+  min-height: var(--touch-target-min);
+}
+
+@media (min-width: 640px) {
+  .login :where(.oa-button) {
+    min-height: auto;
+  }
 }
