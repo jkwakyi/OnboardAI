@@ -16,6 +16,7 @@ export {
   CircleCheckBig,
   FileText,
   FileUp,
+  House,
   Info,
   Inbox,
   LoaderCircle,

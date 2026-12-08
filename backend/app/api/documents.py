@@ -154,10 +154,34 @@ def upload_document(
     request: Request,
     session: Annotated[Session, Depends(get_session)],
     claims: Annotated[TokenClaims, Depends(current_claims)],
-    file: Annotated[UploadFile, File(description="The PDF or TXT document to upload.")],
+    files: Annotated[
+        list[UploadFile], File(alias="file", description="The PDF or TXT document to upload.")
+    ],
 ) -> Document:
-    """Save an uploaded document's original file and record it (U1, U2)."""
+    """Save an uploaded document's original file and record it (U1, U2).
+
+    One file per request. Declared as a list only so a body carrying two
+    can be refused: taken as a single `UploadFile`, Starlette hands over
+    the *last* part and the endpoint answered 201 naming it, so somebody
+    who selected two documents was told one upload succeeded and never
+    learned the other had been discarded. Measured on 7 December 2026 with
+    two text parts both named `file`.
+
+    The Admin Upload Page sends one part per request and the file input
+    does not accept a multiple selection, so nothing this project ships
+    reaches the refusal - it is here for the caller that is not the page.
+    """
     settings = get_settings()
+
+    if len(files) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Send one document per request. This request carried {len(files)}. "
+                "Upload them one at a time."
+            ),
+        )
+    file = files[0]
 
     # The token says who this is; the table says whether they still exist.
     # A token outlives the account it names (TD-19), and the documents row

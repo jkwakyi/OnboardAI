@@ -37,6 +37,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.api.auth_check import BEARER, MAX_ROW_ID
+from app.api.escalations import MAX_HR_REPLY_CHARACTERS
 from app.db.models import ChatLog, Escalation, User
 from app.db.session import get_session
 from app.main import create_app
@@ -664,6 +665,32 @@ def test_a_blank_reply_is_refused(api, accounts, db_session):
         assert answer(api, accounts, escalation_id, {"hr_reply": blank}).status_code == 422
 
     assert db_session.scalars(select(Escalation)).one().status == "open"
+
+
+def test_a_reply_longer_than_the_limit_is_refused(api, accounts, db_session):
+    """This field had no maximum at all. A 2 MB reply was accepted and
+    stored whole, measured on 7 December 2026 - `hr_reply` is a `Text`
+    column, so the database imposes nothing and the endpoint was the only
+    place a limit could live.
+
+    The number is a product limit, not a storage one: the longest reply
+    the HR Inbox should let anybody write. Both sides of it are checked,
+    because a maximum that refuses a reply somebody would really send is
+    its own kind of defect.
+    """
+    escalation_id = escalate(api, accounts, db_session)
+
+    at_the_limit = "a" * MAX_HR_REPLY_CHARACTERS
+    assert answer(api, accounts, escalation_id, {"hr_reply": at_the_limit}).status_code == 200
+
+    escalation_id = escalate(api, accounts, db_session, question="And for a second one?")
+    over = "a" * (MAX_HR_REPLY_CHARACTERS + 1)
+    assert answer(api, accounts, escalation_id, {"hr_reply": over}).status_code == 422
+    # Refused, and nothing written: a reply that was stored truncated
+    # would be a reply the employee reads as finished when it is not.
+    still_open = db_session.scalars(select(Escalation).where(Escalation.id == escalation_id)).one()
+    assert still_open.status == "open"
+    assert still_open.hr_reply is None
 
 
 def test_a_request_with_no_reply_in_it_is_refused(api, accounts, db_session):

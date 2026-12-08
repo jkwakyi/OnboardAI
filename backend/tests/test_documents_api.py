@@ -990,13 +990,66 @@ def test_an_upload_that_carries_no_file_names_the_field_it_wanted(api, accounts,
     The 422 has to say which field was missing or the Admin Upload Page
     has nothing to show for it, so the `loc` is asserted rather than just
     the status.
+
+    What is asserted is that the `loc` *names the field*, not one exact
+    shape, because the shape legitimately differs: a body with no `file`
+    part at all reports `["body", "file"]`, while a body with a `file`
+    part that is not a file reports `["body", "file", 0]` - an index into
+    the field. Both name it, which is what the page needs.
+
+    The index is the price of refusing a body that carries two documents.
+    Declared as a single `UploadFile`, Starlette hands the endpoint the
+    *last* part of a two-part body and the upload answered 201 naming it,
+    so somebody who selected two documents was told one upload succeeded
+    and never learned the other was discarded. Declaring a list is what
+    makes that countable. Silently keeping one of two documents is the
+    worse of the two, so the index stays.
+
+    `startswith` on a prefix, not `in`: a `loc` of `["body", "something"]`
+    would satisfy "mentions file" nowhere, but a looser check like
+    `"file" in str(loc)` would also pass for a field called `profile`.
     """
     response = api.post(
         DOCUMENTS, headers=headers_for(accounts, "hr_administrator"), **request_kwargs
     )
 
     assert response.status_code == 422, response.text
-    assert [problem["loc"] for problem in response.json()["detail"]] == [["body", "file"]]
+    locations = [problem["loc"] for problem in response.json()["detail"]]
+    assert locations, "a 422 with no detail tells the page nothing"
+    for location in locations:
+        assert list(location[:2]) == ["body", "file"], location
+
+
+def test_an_upload_carrying_two_documents_is_refused_rather_than_half_kept(
+    api, accounts, db_session
+):
+    """Two parts named `file` used to answer 201, naming the second.
+
+    Measured on 7 December 2026: taken as a single `UploadFile`, Starlette
+    hands the endpoint the last part, so the first document was discarded
+    and the caller was told the upload had succeeded. An HR administrator
+    who selected two chapters got one, with nothing on screen to say so -
+    and a knowledge base missing a chapter answers questions about it with
+    the HR fallback, which looks like the assistant not knowing rather
+    than like a failed upload.
+    """
+    before = db_session.query(Document).count()
+
+    response = api.post(
+        DOCUMENTS,
+        headers=headers_for(accounts, "hr_administrator"),
+        files=[
+            ("file", ("first.txt", io.BytesIO(b"The first document.\n"), "text/plain")),
+            ("file", ("second.txt", io.BytesIO(b"The second document.\n"), "text/plain")),
+        ],
+    )
+
+    assert response.status_code == 422, response.text
+    assert "one document per request" in response.json()["detail"].lower()
+    assert "2" in response.json()["detail"]
+    # Neither was stored: a refusal that kept one would be the same defect
+    # with a different status code.
+    assert db_session.query(Document).count() == before
 
 
 def test_an_employee_cannot_delete_a_document(api, accounts, db_session, collection):

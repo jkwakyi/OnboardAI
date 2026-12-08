@@ -10,7 +10,7 @@
  * Inbox, Chat, and an Employee sees Home and Chat.
  */
 import type { Accent } from '../components'
-import { FileText, Inbox, Info, MessageSquare, type LucideIcon } from '../components/icons'
+import { FileText, House, Inbox, MessageSquare, type LucideIcon } from '../components/icons'
 import type { Role } from '../session/roles'
 
 export interface RouteDefinition {
@@ -44,15 +44,12 @@ export const ROUTES: readonly RouteDefinition[] = [
      * summarises all of them, and wearing `documents` orange would read
      * as belonging to one.
      *
-     * The icon is `Info` because `icons.ts` has no home or dashboard
-     * glyph and that file belongs to the component library rather than
-     * to this ticket.
      */
     path: '/home',
     title: 'Home',
     roles: ['employee', 'hr_administrator'],
     accent: 'info',
-    icon: Info,
+    icon: House,
     ticket: 'ON-66',
   },
   {
