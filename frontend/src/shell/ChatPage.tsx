@@ -12,21 +12,36 @@
  * says it recorded is drawn as pressed, so a refused vote cannot read as
  * a saved one.
  *
- * **HR's reply arrives when the employee asks for it (ON-22, E4).** The
- * contracts define nine endpoints and none of them pushes anything, so
- * there is nothing for this page to listen to. It could poll; it does
- * not, because a page that re-reads every escalation on a timer is a
- * load nobody asked for and a decision nobody wrote down. Instead a
- * question that has been sent to HR carries a "Check for a reply"
- * button, the confirmation beside it says in words that a reply does not
- * arrive on its own, and the reply is shown against the question it
- * answers — which is what E4 means by "in the chat page".
+ * **HR's reply is read when the page opens, and again when the employee
+ * asks (ON-22, E4).** The contracts define nine endpoints and none of
+ * them pushes anything, so there is nothing for this page to listen to.
+ * It could poll; it does not, because a page that re-reads every
+ * escalation on a timer is a load nobody asked for and a decision nobody
+ * wrote down. So `GET /api/escalations` is read once on mount and again
+ * on a press, and every place a reply is shown says in words that it
+ * does not arrive on its own.
  *
- * There is deliberately no read of the escalations on mount. The
- * transcript lives in this page's state and nowhere else, so a freshly
- * mounted page has no turns for a reply to belong to: every row fetched
- * then would match nothing on screen, which is a request whose result
- * cannot be shown.
+ * **A reply has to survive the tab being closed, which is the whole of
+ * ON-22.** The transcript lives in this page's state and nowhere else
+ * (TD-33), so an employee who escalates a question, closes the tab and
+ * comes back tomorrow has no turn for a reply to belong to — and
+ * `navigation.ts` gives them no other page to look on, because the HR
+ * Inbox is HR's. A reply drawn only against an on-screen turn is
+ * therefore a reply they can never see, which is the situation before
+ * ON-21 and ON-22, where a question sent to HR vanished.
+ *
+ * So the read feeds two places. A question still in the transcript keeps
+ * its reply on its own turn, where the question it answers is already
+ * above it. Every escalation with no turn on screen is listed in a panel
+ * of its own instead, quoting the question it was opened on — which the
+ * escalation itself carries, so a reply can stand without the
+ * conversation that produced it. One question is never in both: the panel
+ * leaves out any chat log the transcript is already showing.
+ *
+ * **The read failing must not stop anybody asking a question.** Answering
+ * questions is what this page is for, so a list of escalations it could
+ * not fetch is one line in one panel with a button to try again, and
+ * nothing else on the page changes.
  *
  * **A fallback is not a failure, and must not look like one.** The
  * contracts are explicit that a timeout, a provider error, invalid
@@ -42,8 +57,10 @@
  * saves every chat (ON-47), but the contracts define exactly nine
  * endpoints and none of them reads chat history back, so there is
  * nothing to restore from and nothing here pretends otherwise: a reload
- * starts an empty page. Inventing a tenth endpoint to fix that is not
- * this ticket's to do.
+ * starts with no conversation in it. Inventing a tenth endpoint to fix
+ * that is not this ticket's to do — which is exactly why the escalation
+ * panel quotes the question out of the escalation rather than trying to
+ * rebuild the turn it came from.
  *
  * **No failure is rethrown from a handler here (ON-75).** The two classes
  * the API client promises are not the only things that can go wrong — a
@@ -77,7 +94,7 @@ import {
 // and adding to that list means editing a file these tickets do not own.
 // Same objects either way.
 import { rateAnswer, type Rating } from '../api/chat'
-import { listEscalations } from '../api/escalations'
+import { listEscalations, type EscalationDetail } from '../api/escalations'
 import { Button, Card, CitationChip, EmptyState, FormField, StatusPill } from '../components'
 import { Inbox, MessageSquare, SearchX } from '../components/icons'
 import { useSession } from '../session/SessionContext'
@@ -134,6 +151,31 @@ export type HrReply =
   | { state: 'replied'; text: string }
   | { state: 'failed'; message: string }
 
+/**
+ * What this page knows about the employee's escalations (ON-22, E4).
+ *
+ * Three things that genuinely coexist rather than one of three states:
+ * rows already read, a read in flight, and a read that failed. A union
+ * would have to drop the rows to say "reading", and the list would then
+ * empty itself every time the employee pressed the button to refresh it.
+ *
+ * `rows` is null until a read has succeeded — which is a different thing
+ * from an employee with no escalations, whose `rows` is an empty list.
+ * The panel says nothing at all about the second and says it is looking
+ * for the first.
+ */
+export interface WithHr {
+  /** A read is in flight. */
+  reading: boolean
+  /** The last successful read, or null before there has been one. */
+  rows: EscalationDetail[] | null
+  /** Why the last read failed, when it did. */
+  message?: string
+}
+
+/** Before the mount read has answered. */
+export const WITH_HR_FIRST_READ: WithHr = { reading: true, rows: null }
+
 export const EMPTY_TITLE = 'Ask about anything in the HR documents'
 export const EMPTY_DESCRIPTION =
   'Answers come only from documents HR has approved and uploaded, and every answer shows which ones it used.'
@@ -188,7 +230,8 @@ export const SENT_TO_HR_LABEL = 'Sent to HR'
  */
 export const SENT_TO_HR_DETAIL =
   'It is saved for HR to review. A reply does not arrive on its own — press ' +
-  'Check for a reply to see it on this question.'
+  'Check for a reply to see it on this question. It is also listed under ' +
+  'Your questions with HR when you open this page again.'
 
 /** The thumbs, and the question above them (ON-19). */
 export const RATING_LABEL = 'Was this answer helpful?'
@@ -209,6 +252,34 @@ export const RATING_HELPER = 'Ratings are read by HR. They do not change the ass
 export const CHECK_FOR_REPLY_LABEL = 'Check for a reply'
 export const HR_REPLY_LABEL = 'HR reply'
 export const NO_REPLY_YET = 'HR has not replied yet.'
+
+/**
+ * The panel of questions already with HR, and its own button (ON-22, E4).
+ *
+ * This is where a reply is found by an employee who closed the tab: the
+ * transcript is gone, so the question is quoted from the escalation and
+ * the reply stands under it. "Check for replies", plural, because this
+ * one re-reads the whole list rather than one question — a different act
+ * from `CHECK_FOR_REPLY_LABEL` on a turn, and a different label so the
+ * two cannot be mistaken for each other on screen or in a test.
+ */
+export const WITH_HR_LABEL = 'Your questions with HR'
+export const CHECK_FOR_REPLIES_LABEL = 'Check for replies'
+export const WITH_HR_READING = 'Looking for replies from HR…'
+
+/**
+ * What the panel may claim about how a reply gets there.
+ *
+ * Both halves are true of the code as written: the list is read on mount
+ * and on a press, and nothing else makes a reply appear. It must not be
+ * softened into implying the page keeps itself up to date — nothing
+ * pushes to this page and nothing polls, and a sentence that suggests
+ * otherwise is the promise ON-76 removed from the escalation
+ * confirmation, moved to a new place.
+ */
+export const WITH_HR_DETAIL =
+  'A reply does not arrive on its own. This list is read when the page opens, ' +
+  'and again when you press Check for replies.'
 
 /**
  * What a question is labelled as while it is in flight.
@@ -269,6 +340,65 @@ function reportUnexpected(failure: unknown): void {
   console.error('OnboardAI chat: unexpected failure handling a turn', failure)
 }
 
+/**
+ * The replies in a list of escalations, keyed by the answer each is about.
+ *
+ * Only rows that carry a reply. An open escalation contributes nothing,
+ * because "HR has not replied yet" under a turn whose button nobody
+ * pressed is a claim made out of a read the employee did not ask for —
+ * and the page's rule is that an unchecked question says nothing about a
+ * reply at all.
+ *
+ * Last row wins, for the reason the per-question check takes `at(-1)`: a
+ * question sent to HR twice has two rows, and the one shown is the last
+ * the server listed, in the order the server listed them.
+ */
+export function repliesIn(rows: EscalationDetail[]): Record<number, HrReply> {
+  const found: Record<number, HrReply> = {}
+  for (const row of rows) {
+    if (row.chat_log_id !== null && row.hr_reply !== null) {
+      found[row.chat_log_id] = { state: 'replied', text: row.hr_reply }
+    }
+  }
+  return found
+}
+
+/**
+ * The chat logs the transcript is showing right now.
+ *
+ * Answered turns only: a turn still waiting, or one that failed, has no
+ * chat log at all — the id comes back with the answer — so there is
+ * nothing an escalation could be matched against.
+ */
+export function answeredIds(turns: Turn[]): Set<number> {
+  return new Set(turns.flatMap((turn) => (turn.state === 'answered' ? [turn.answer.id] : [])))
+}
+
+/**
+ * The escalations to list in the panel, in the order they are listed.
+ *
+ * Left out: any escalation whose chat log is still in the transcript.
+ * That question keeps its reply on its own turn, directly under the
+ * answer it was escalated from, and listing it here as well would put
+ * the same reply on screen twice. An escalation whose `chat_log_id` is
+ * null can match no turn, so it is always the panel's.
+ *
+ * Replied first. The reason an employee opens this page the next day is
+ * to find out whether HR answered, and a reply below nine open questions
+ * is a reply they scroll past. Inside each group the order is the
+ * server's — open ones longest-wait first — because `sort` is stable, so
+ * the queue order `GET /api/escalations` returns is kept rather than
+ * reinvented here.
+ */
+export function withHrRows(
+  rows: EscalationDetail[],
+  onScreen: ReadonlySet<number>,
+): EscalationDetail[] {
+  return rows
+    .filter((row) => row.chat_log_id === null || !onScreen.has(row.chat_log_id))
+    .sort((first, second) => Number(second.hr_reply !== null) - Number(first.hr_reply !== null))
+}
+
 /** A citation's two lines: which document, and where in it. */
 export function citationLabels(citation: Citation): { title: string; location: string } {
   return {
@@ -287,6 +417,7 @@ export default function ChatPage() {
   const [escalated, setEscalated] = useState<Record<number, Escalated>>({})
   const [rated, setRated] = useState<Record<number, Rated>>({})
   const [replies, setReplies] = useState<Record<number, HrReply>>({})
+  const [withHr, setWithHr] = useState<WithHr>(WITH_HR_FIRST_READ)
   const nextId = useRef(0)
   const latest = useRef<HTMLDivElement | null>(null)
 
@@ -388,20 +519,86 @@ export default function ChatPage() {
     [api],
   )
 
+  /**
+   * Read the escalations, and put what came back where it is shown.
+   *
+   * Every escalation this token's holder may read, which for an employee
+   * is their own and only their own — the server decides that from the
+   * `users` table, so there is nothing to ask for and nothing for this
+   * page to filter by person.
+   *
+   * One read serves both places a reply can appear, so pressing either
+   * button refreshes the panel and every turn on screen rather than
+   * leaving one of them showing something older than the other.
+   *
+   * **The shape is checked here, once, at the boundary.** The rows are
+   * filtered and sorted in two places below and the panel renders from
+   * them, so a reply that is not a list would throw inside a render —
+   * which takes the whole page down rather than failing one request. A
+   * `TypeError` raised here is reported like any other unexpected
+   * failure (ON-75): the employee is told, and the page keeps working.
+   */
+  const readWithHr = useCallback(
+    async (signal?: AbortSignal): Promise<EscalationDetail[]> => {
+      const mine = await listEscalations(api, { signal })
+      if (!Array.isArray(mine)) {
+        throw new TypeError('GET /api/escalations did not answer with a list of escalations.')
+      }
+      setWithHr({ reading: false, rows: mine })
+      setReplies((current) => ({ ...current, ...repliesIn(mine) }))
+      return mine
+    },
+    [api],
+  )
+
+  /**
+   * The panel's own read: on mount, and whenever its button is pressed.
+   *
+   * The rows already read are kept while a new read is in flight, so a
+   * refresh does not empty the list the employee is reading. A failure
+   * is the panel's line to carry and nothing else on the page changes —
+   * asking questions is what this page is for.
+   */
+  const refreshWithHr = useCallback(
+    async (signal?: AbortSignal): Promise<void> => {
+      setWithHr((current) => ({ ...current, reading: true, message: undefined }))
+      try {
+        await readWithHr(signal)
+      } catch (failure) {
+        // Our own abort on unmount, not a failure to report to anybody.
+        if (failure instanceof DOMException && failure.name === 'AbortError') return
+        reportUnexpected(failure)
+        setWithHr((current) => ({ ...current, reading: false, message: messageFor(failure) }))
+      }
+    },
+    [readWithHr],
+  )
+
+  // Once, when the page opens. Not on a timer: nothing here polls, and
+  // the two buttons are what reads it again (ON-22). Aborted on unmount,
+  // so a page the employee has left does not come back to set state.
+  useEffect(() => {
+    const controller = new AbortController()
+    void refreshWithHr(controller.signal)
+    return () => {
+      controller.abort()
+    }
+  }, [refreshWithHr])
+
   const checkForReply = useCallback(
     async (chatLogId: number): Promise<void> => {
       setReplies((current) => ({ ...current, [chatLogId]: { state: 'checking' } }))
       try {
-        // Every escalation this token's holder may read, which for an
-        // employee is their own and only their own — the server decides
-        // that from the `users` table, so there is nothing to ask for
-        // and nothing for this page to filter by person.
-        const mine = await listEscalations(api)
+        const mine = await readWithHr()
         // The reply belongs against the question it answers: an
         // escalation carries the chat log it was opened on, which is the
         // fallback turn on screen. `at(-1)` rather than `find`, because
         // a question sent to HR twice has two rows: the one shown is the
         // last the server listed, in the order the server listed them.
+        //
+        // Set here as well as by `readWithHr`, because this is the one
+        // press that is allowed to say "not replied yet": the employee
+        // asked about this question, so an absence is an answer to them.
         const text =
           mine.filter((row) => row.chat_log_id === chatLogId && row.hr_reply !== null).at(-1)
             ?.hr_reply ?? null
@@ -412,7 +609,8 @@ export default function ChatPage() {
       } catch (failure) {
         // A failure here must not break the chat: asking questions has
         // to keep working, so this is one turn's check that failed and
-        // can be pressed again.
+        // can be pressed again. The panel is left as it was rather than
+        // also reporting it — one failed read is one message.
         reportUnexpected(failure)
         setReplies((current) => ({
           ...current,
@@ -420,7 +618,7 @@ export default function ChatPage() {
         }))
       }
     },
-    [api],
+    [readWithHr],
   )
 
   const retry = useCallback(
@@ -439,6 +637,18 @@ export default function ChatPage() {
 
   return (
     <div className="chat">
+      {/* Above the transcript, because on the page this exists for — a
+          fresh one, the morning after a question was escalated — the
+          transcript is empty and this is the only thing on screen with
+          anything in it. */}
+      <WithHrView
+        onRefresh={() => {
+          void refreshWithHr()
+        }}
+        onScreen={answeredIds(turns)}
+        withHr={withHr}
+      />
+
       <div className="chat__transcript">
         {turns.length === 0 ? (
           <EmptyState
@@ -712,6 +922,94 @@ function Rate({
         </p>
       )}
     </div>
+  )
+}
+
+/**
+ * The questions already with HR, and anything HR said (ON-22, E4).
+ *
+ * This is the half of E4 that still works after the tab has been closed.
+ * The transcript does not survive a reload (TD-33) and an employee has no
+ * other page, so without this panel a reply could only ever be seen in
+ * the same uninterrupted page session that asked the question — and an
+ * employee who came back the next day to find out whether HR had answered
+ * had no control anywhere that could fetch or show it.
+ *
+ * Each row quotes the question the escalation was opened on, from the
+ * escalation's own `question` field, so a reply reads as an exchange
+ * rather than as an answer to nothing.
+ *
+ * **Nothing is shown when there is nothing to show.** An employee who has
+ * never sent a question to HR gets no panel at all, rather than an empty
+ * one explaining what it would contain. What is *not* silent is a read
+ * still in flight or a read that failed: the first says it is looking and
+ * the second says why it could not, because an employee who escalated a
+ * question yesterday must not be shown a page that merely omits it.
+ */
+function WithHrView({
+  onRefresh,
+  onScreen,
+  withHr,
+}: {
+  onRefresh: () => void
+  onScreen: ReadonlySet<number>
+  withHr: WithHr
+}) {
+  const listed = withHr.rows === null ? [] : withHrRows(withHr.rows, onScreen)
+  const read = withHr.rows !== null
+
+  // Read, nothing of this employee's to list, and nothing went wrong.
+  if (read && listed.length === 0 && withHr.message === undefined) return null
+
+  return (
+    <Card accent="escalations" label={WITH_HR_LABEL}>
+      {/* The transcript's own column layout, reused rather than given a
+          class of its own: this page's stylesheet is being changed
+          centrally this round, so the panel is built from the classes
+          that already exist (recorded as debt). */}
+      <div className="chat__transcript">
+        {!read && withHr.reading && (
+          <p aria-live="polite" className="chat__waiting">
+            {WITH_HR_READING}
+          </p>
+        )}
+
+        {listed.length > 0 && (
+          <ul className="chat__turns">
+            {listed.map((row) => (
+              <li className="chat__answer" key={row.id}>
+                <p className="chat__question">{row.question}</p>
+                {row.hr_reply === null ? (
+                  <p className="chat__detail">{NO_REPLY_YET}</p>
+                ) : (
+                  <div className="chat__citations">
+                    <p className="chat__citations-label">{HR_REPLY_LABEL}</p>
+                    <p className="chat__text">{row.hr_reply}</p>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="chat__escalate">
+          <Button loading={withHr.reading} onClick={onRefresh} size="sm" variant="secondary">
+            {CHECK_FOR_REPLIES_LABEL}
+          </Button>
+          {withHr.message !== undefined && (
+            /* Polite rather than an alert: nothing the employee did
+               failed on the mount read, and the chat beside it is
+               working. The alerts on this page are for a question that
+               could not be asked. */
+            <p aria-live="polite" className="chat__detail">
+              {withHr.message}
+            </p>
+          )}
+        </div>
+
+        <p className="chat__detail">{WITH_HR_DETAIL}</p>
+      </div>
+    </Card>
   )
 }
 
