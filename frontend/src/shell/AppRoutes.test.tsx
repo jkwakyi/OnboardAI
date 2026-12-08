@@ -10,6 +10,7 @@ import { render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { EMPLOYEE_TOKEN, HR_TOKEN, renderApp } from '../test/renderApp'
+import { QUEUE_EMPTY_DETAIL } from './DashboardPage'
 import { EMPTY_TITLE } from './InboxPage'
 
 /** The rail is the shell: if it is there, the page rendered inside it. */
@@ -41,7 +42,7 @@ afterEach(() => {
 })
 
 describe('signed out', () => {
-  it.each(['/chat', '/documents', '/inbox', '/'])(
+  it.each(['/chat', '/documents', '/inbox', '/home', '/'])(
     'sends a request for %s to the login page',
     (path) => {
       renderApp({ path })
@@ -85,14 +86,22 @@ describe('as an Employee', () => {
     expect(screen.getByRole('heading', { name: 'Chat' })).toBeInTheDocument()
   })
 
-  it('sees only the chat link', () => {
+  it('sees the home and chat links, and neither HR page', () => {
     renderApp({ path: '/chat', token: EMPLOYEE_TOKEN })
 
     const nav = screen.getByRole('navigation', { name: 'Navigation' })
     expect(nav).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Home' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Chat' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Documents' })).toBeNull()
     expect(screen.queryByRole('link', { name: 'HR Inbox' })).toBeNull()
+  })
+
+  it('may open the home page, which is theirs as well as HR’s', () => {
+    renderApp({ path: '/home', token: EMPLOYEE_TOKEN })
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Home' })).toBeInTheDocument()
+    expect(screen.queryByText('Not authorised')).toBeNull()
   })
 
   it.each(['/documents', '/inbox'])('is refused %s, in place', (path) => {
@@ -113,6 +122,7 @@ describe('as an Employee', () => {
 
 describe('as an HR administrator', () => {
   it.each([
+    ['/home', 'Home'],
     ['/documents', 'Documents'],
     ['/inbox', 'HR Inbox'],
     ['/chat', 'Chat'],
@@ -123,10 +133,10 @@ describe('as an HR administrator', () => {
     expect(screen.queryByText('Not authorised')).toBeNull()
   })
 
-  it('sees all three links', () => {
+  it('sees all four links', () => {
     renderApp({ path: '/chat', token: HR_TOKEN })
 
-    for (const title of ['Documents', 'HR Inbox', 'Chat']) {
+    for (const title of ['Home', 'Documents', 'HR Inbox', 'Chat']) {
       expect(screen.getByRole('link', { name: title })).toBeInTheDocument()
     }
   })
@@ -148,6 +158,23 @@ describe('the HR Inbox', () => {
     renderApp({ path: '/inbox', token: HR_TOKEN })
 
     expect(await screen.findByText(EMPTY_TITLE)).toBeInTheDocument()
+    expect(screen.queryByText(/built in ON-/)).toBeNull()
+  })
+})
+
+describe('the dashboard home', () => {
+  it('is a page, not a promise of one', async () => {
+    // The route table and `PAGES` are two entries, and a route added to
+    // the first without the second is a rail link to a placeholder that
+    // names the ticket. ON-66 built the page, so that placeholder here
+    // means the page was unmounted by accident.
+    renderApp({ path: '/home', token: HR_TOKEN })
+
+    // Waited for the ready state, not for the tile labels: a tile is a
+    // card while it loads and a stat tile once it has its number, so the
+    // element holding the label is replaced and a `findByText` on one
+    // resolves with a node that is detached by the next line.
+    expect(await screen.findByText(QUEUE_EMPTY_DETAIL)).toBeInTheDocument()
     expect(screen.queryByText(/built in ON-/)).toBeNull()
   })
 })

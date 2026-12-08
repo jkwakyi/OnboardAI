@@ -6,11 +6,11 @@
  * the router and not to the navigation, or worse, removed from the
  * navigation and left reachable by typing the URL.
  *
- * Order here is the order in the rail, so HR sees Documents, HR Inbox,
- * Chat, and an Employee sees the one route they have.
+ * Order here is the order in the rail, so HR sees Home, Documents, HR
+ * Inbox, Chat, and an Employee sees Home and Chat.
  */
 import type { Accent } from '../components'
-import { FileText, Inbox, MessageSquare, type LucideIcon } from '../components/icons'
+import { FileText, Inbox, Info, MessageSquare, type LucideIcon } from '../components/icons'
 import type { Role } from '../session/roles'
 
 export interface RouteDefinition {
@@ -25,7 +25,36 @@ export interface RouteDefinition {
   ticket: string
 }
 
+/**
+ * The chat page's path, written down once.
+ *
+ * The route table, the employee's quick action and the dashboard's "Ask
+ * a question" card all point at the chat, and three copies of the string
+ * is three places for one of them to stop matching.
+ */
+export const CHAT_PATH = '/chat'
+
 export const ROUTES: readonly RouteDefinition[] = [
+  {
+    /**
+     * The dashboard home (ON-66): what this person's activity adds up to,
+     * counted from the lists the other pages already read.
+     *
+     * `info` rather than one of the three section accents: the page
+     * summarises all of them, and wearing `documents` orange would read
+     * as belonging to one.
+     *
+     * The icon is `Info` because `icons.ts` has no home or dashboard
+     * glyph and that file belongs to the component library rather than
+     * to this ticket.
+     */
+    path: '/home',
+    title: 'Home',
+    roles: ['employee', 'hr_administrator'],
+    accent: 'info',
+    icon: Info,
+    ticket: 'ON-66',
+  },
   {
     path: '/documents',
     title: 'Documents',
@@ -43,7 +72,7 @@ export const ROUTES: readonly RouteDefinition[] = [
     ticket: 'ON-21',
   },
   {
-    path: '/chat',
+    path: CHAT_PATH,
     title: 'Chat',
     roles: ['employee', 'hr_administrator'],
     accent: 'chat',
@@ -61,6 +90,15 @@ export const LOGIN_PATH = '/login'
  * Chat for both roles: the epic calls it the primary surface and names it
  * as the employee's default, and an HR administrator can ask questions
  * too - the rail gives them Chat as well.
+ *
+ * **ON-66 added a Home page and did not make it the landing page.** It is
+ * the obvious candidate and the decision was deliberate: moving it is one
+ * line here, but the landing path is also what the login page sends
+ * somebody to after signing in, so `LoginPage.test.tsx` asserts the Chat
+ * page six times over and `NotFound`'s way out is labelled "Go to chat".
+ * Changing this constant without those is a change that leaves the tests
+ * and the labels describing the old behaviour. Home is first in the rail,
+ * one click from anywhere.
  */
 export const DEFAULT_PATH = '/chat'
 
@@ -71,7 +109,7 @@ export interface QuickAction {
 }
 
 export const QUICK_ACTIONS: Record<Role, QuickAction> = {
-  employee: { label: 'Ask a question', path: '/chat', accent: 'chat' },
+  employee: { label: 'Ask a question', path: CHAT_PATH, accent: 'chat' },
   hr_administrator: {
     label: 'Upload a document',
     path: '/documents',
