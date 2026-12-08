@@ -194,6 +194,46 @@ def test_a_get_is_not_allowed(api):
     assert api.get(LOGIN).status_code == 405
 
 
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {"data": {"email": EMPLOYEE_EMAIL, "password": EMPLOYEE_PASSWORD}},
+            id="form-encoded",
+        ),
+        pytest.param({"json": [EMPLOYEE_EMAIL, EMPLOYEE_PASSWORD]}, id="an array"),
+        pytest.param({"json": "credentials"}, id="a bare string"),
+    ],
+)
+def test_a_body_that_is_not_a_json_object_is_a_422(api, request_kwargs):
+    """ "Format: HTTP/JSON between the API Client and the Backend API."
+
+    A 422 and specifically not a 401: the form-encoded case carries the
+    *correct* password, and answering "the email address or password is
+    incorrect" to a caller who got the content type wrong is an afternoon
+    spent checking a password that was right all along.
+    """
+    response = api.post(LOGIN, **request_kwargs)
+
+    assert response.status_code == 422, response.text
+
+
+def test_a_malformed_body_does_not_spend_anybodys_allowance(api):
+    """Request validation runs before the attempt limit, so a client that
+    cannot form a request cannot lock an address out.
+
+    The limit is keyed on the address in the body (TD-20), and a malformed
+    body has no address to key on - so the check has to be after
+    validation, and it is. If it ever moves in front of it, a stranger
+    sending the HR administrator's address with no password at all would
+    spend their allowance a hundred times over.
+    """
+    for _ in range(CEILING + 1):
+        assert api.post(LOGIN, json={"email": HR_EMAIL}).status_code == 422
+
+    assert api.post(LOGIN, json={"email": HR_EMAIL, "password": HR_PASSWORD}).status_code == 200
+
+
 # --- the attempt limit (TD-20) -----------------------------------------
 
 

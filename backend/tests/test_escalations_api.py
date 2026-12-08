@@ -36,7 +36,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
-from app.api.auth_check import BEARER
+from app.api.auth_check import BEARER, MAX_ROW_ID
 from app.db.models import ChatLog, Escalation, User
 from app.db.session import get_session
 from app.main import create_app
@@ -325,6 +325,32 @@ def test_an_id_of_zero_is_refused_before_the_database_is_asked(api, accounts):
         api.post(ESCALATIONS, json={"chat_log_id": 0}, headers=headers_for(accounts)).status_code
         == 422
     )
+
+
+@pytest.mark.parametrize(
+    "chat_log_id",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(None, id="null"),
+        pytest.param(2.5, id="a fraction"),
+        pytest.param(MAX_ROW_ID + 1, id="larger than a row id can be"),
+        pytest.param(2**63, id="larger than the driver can bind"),
+    ],
+)
+def test_an_answer_id_that_could_not_exist_is_refused(api, accounts, db_session, chat_log_id):
+    """Refused by the model, so nothing is written and nothing is asked of
+    the database.
+
+    The last two are what `MAX_ROW_ID` is for; `test_chat_api.py` has what
+    each of them did before the bound existed, which was not the same
+    thing - one was a 404 and the other a 500 out of the SQLite driver.
+    """
+    response = api.post(
+        ESCALATIONS, json={"chat_log_id": chat_log_id}, headers=headers_for(accounts)
+    )
+
+    assert response.status_code == 422, response.text
+    assert db_session.scalars(select(Escalation)).all() == []
 
 
 def test_the_endpoint_is_behind_auth_check(api):
@@ -652,6 +678,36 @@ def test_an_escalation_that_does_not_exist_cannot_be_answered(api, accounts):
 
 def test_an_escalation_id_of_zero_is_refused_before_the_database_is_asked(api, accounts):
     assert answer(api, accounts, 0).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "escalation_id",
+    [
+        pytest.param(-4, id="negative"),
+        pytest.param("latest", id="words"),
+        pytest.param(MAX_ROW_ID + 1, id="larger than a row id can be"),
+        pytest.param(2**63, id="larger than the driver can bind"),
+    ],
+)
+def test_a_path_id_that_could_not_name_an_escalation_is_refused(api, accounts, escalation_id):
+    """The path parameter is validated like a body field, by the same layer.
+
+    The last two are what `MAX_ROW_ID` is for; `test_chat_api.py` has what
+    each of them did before the bound existed, which was not the same
+    thing - one was a 404 and the other a 500 out of the SQLite driver.
+    """
+    assert answer(api, accounts, escalation_id).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [pytest.param(None, id="null"), pytest.param(7, id="a number"), pytest.param([], id="a list")],
+)
+def test_a_reply_that_is_not_text_is_refused(api, accounts, db_session, reply):
+    escalation_id = escalate(api, accounts, db_session)
+
+    assert answer(api, accounts, escalation_id, {"hr_reply": reply}).status_code == 422
+    assert db_session.scalars(select(Escalation)).one().status == "open"
 
 
 def test_answering_the_same_question_twice_is_refused(api, accounts, db_session):

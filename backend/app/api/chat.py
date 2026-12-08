@@ -60,7 +60,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.auth_check import current_claims
+from app.api.auth_check import MAX_ROW_ID, current_claims
 from app.db.models import RATINGS, User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
@@ -303,6 +303,11 @@ class FeedbackRequest(BaseModel):
 
     chat_log_id: int = Field(
         gt=0,
+        # Bounded above as well as below, because an id is only a row id:
+        # see `MAX_ROW_ID`. Declared here rather than checked in the
+        # endpoint body so it is stated once and appears in the generated
+        # schema.
+        le=MAX_ROW_ID,
         description="The id from POST /api/chat/ask of the answer being rated.",
     )
     rating: str = Field(

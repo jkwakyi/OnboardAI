@@ -43,7 +43,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.auth_check import current_claims
+from app.api.auth_check import MAX_ROW_ID, current_claims
 from app.config import get_settings
 from app.db.models import Document, Section, User
 from app.db.session import get_session
@@ -360,7 +360,7 @@ def delete_document(
         # `PathParam` because `pathlib.Path` holds the plain name in this
         # module, and a filesystem path is the other thing this file is
         # full of - the two being one word apart is how they get confused.
-        PathParam(alias="id", gt=0, description="The document to remove."),
+        PathParam(alias="id", gt=0, le=MAX_ROW_ID, description="The document to remove."),
     ],
 ) -> None:
     """Remove a document from both stores, or change nothing.

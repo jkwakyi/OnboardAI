@@ -47,7 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.auth_check import HR, current_claims
+from app.api.auth_check import HR, MAX_ROW_ID, current_claims
 from app.db.models import Escalation, User
 from app.db.session import get_session
 from app.services.auth import TokenClaims
@@ -83,6 +83,9 @@ class EscalationRequest(BaseModel):
 
     chat_log_id: int = Field(
         gt=0,
+        # Bounded above as well as below: an id larger than a row id can be
+        # names nothing. See `MAX_ROW_ID`.
+        le=MAX_ROW_ID,
         description="The id from POST /api/chat/ask of the fallback answer being escalated.",
     )
 
@@ -299,7 +302,7 @@ def reply_to_escalation(
     claims: Annotated[TokenClaims, Depends(current_claims)],
     escalation_id: Annotated[
         int,
-        Path(alias="id", gt=0, description="The escalation being answered."),
+        Path(alias="id", gt=0, le=MAX_ROW_ID, description="The escalation being answered."),
     ],
 ) -> EscalationDetail:
     """Answer one escalation and close it (E3).
