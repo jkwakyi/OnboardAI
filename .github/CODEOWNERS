@@ -1,0 +1,10 @@
+# Code owners are asked to review pull requests that touch their files.
+#
+# An owner must have write access or GitHub silently skips them. All three
+# of us do, checked on 8 December 2026 against the repository's collaborator
+# list: jkwakyi (admin), bcampos08 (write), msayday (write).
+#
+# GitHub never asks the author to review their own pull request, so in
+# practice this requests the other two.
+
+*                 @jkwakyi @bcampos08 @msayday
