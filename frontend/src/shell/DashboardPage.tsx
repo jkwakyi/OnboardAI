@@ -27,10 +27,11 @@
  *
  * **A 200 is not a promise about the shape of what came with it.** The
  * rows are checked before they are counted or rendered, because an
- * object where the list should be reached `.map` on the Documents page
- * yesterday and, with no error boundary above it, blanked the page. The
- * check belongs in `api/escalations.ts` beside the one `listDocuments`
- * already does; it is here because that file is not this ticket's.
+ * object where the list should be once reached `.map` on the Documents
+ * page and, with no error boundary above it, blanked the page -
+ * `listDocuments` grew its own check in answer to that. The one here
+ * belongs beside it in `api/escalations.ts`, and is in this file because
+ * that one is not this ticket's.
  *
  * **The escalation cards are the HR Inbox's cards.** `EscalationCard`
  * and `useReplies` are both imported from `InboxPage`, so a reply sent
