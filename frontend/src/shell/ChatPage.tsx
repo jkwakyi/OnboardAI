@@ -411,7 +411,17 @@ export function citationLabels(citation: Citation): { title: string; location: s
 }
 
 export default function ChatPage() {
-  const { api } = useSession()
+  const { api, session } = useSession()
+  // `GET /api/escalations` serves two different lists: an employee their
+  // own escalations, and an HR administrator the whole queue — one
+  // endpoint with two readers, which is what the contracts specify. This
+  // panel is the employee half of it (ON-22), so it is gated on the role
+  // rather than on the endpoint. Without the gate an HR administrator,
+  // whose landing page is also /chat, saw every employee's question under
+  // the heading "Your questions with HR". HR reads escalations in the
+  // Inbox (ON-21), where they are labelled as other people's and carry
+  // the reply box.
+  const isEmployee = session?.role === 'employee'
   const [turns, setTurns] = useState<Turn[]>([])
   const [draft, setDraft] = useState('')
   const [escalated, setEscalated] = useState<Record<number, Escalated>>({})
@@ -578,12 +588,13 @@ export default function ChatPage() {
   // the two buttons are what reads it again (ON-22). Aborted on unmount,
   // so a page the employee has left does not come back to set state.
   useEffect(() => {
+    if (!isEmployee) return
     const controller = new AbortController()
     void refreshWithHr(controller.signal)
     return () => {
       controller.abort()
     }
-  }, [refreshWithHr])
+  }, [isEmployee, refreshWithHr])
 
   const checkForReply = useCallback(
     async (chatLogId: number): Promise<void> => {
@@ -641,13 +652,15 @@ export default function ChatPage() {
           fresh one, the morning after a question was escalated — the
           transcript is empty and this is the only thing on screen with
           anything in it. */}
-      <WithHrView
-        onRefresh={() => {
-          void refreshWithHr()
-        }}
-        onScreen={answeredIds(turns)}
-        withHr={withHr}
-      />
+      {isEmployee && (
+        <WithHrView
+          onRefresh={() => {
+            void refreshWithHr()
+          }}
+          onScreen={answeredIds(turns)}
+          withHr={withHr}
+        />
+      )}
 
       <div className="chat__transcript">
         {turns.length === 0 ? (

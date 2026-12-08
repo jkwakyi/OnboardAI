@@ -1461,6 +1461,33 @@ it('says nothing at all to an employee who has never sent a question to HR', asy
   expect(screen.queryByRole('button', { name: CHECK_FOR_REPLIES_LABEL })).not.toBeInTheDocument()
 })
 
+it('shows an HR administrator nothing, because the list it would get is everyone’s', async () => {
+  /**
+   * `GET /api/escalations` has two readers: it serves an employee their
+   * own escalations and an HR administrator the whole queue. This panel is
+   * the employee half, and `DEFAULT_PATH` sends both roles to /chat at
+   * sign-in - so without a role gate an HR administrator landed here and
+   * read every employee's question under "Your questions with HR", in the
+   * first person, with other people's replies beneath them.
+   *
+   * The rows below belong to two other people, which is exactly what the
+   * endpoint returns to HR.
+   */
+  answer('escalations', [RESOLVED_ESCALATION, OPEN_ESCALATION])
+  open(HR_TOKEN)
+
+  await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument())
+
+  expect(screen.queryByRole('region', { name: WITH_HR_LABEL })).not.toBeInTheDocument()
+  expect(screen.queryByText(RESOLVED_ESCALATION.question)).not.toBeInTheDocument()
+  expect(screen.queryByText(HR_ANSWER)).not.toBeInTheDocument()
+  expect(screen.queryByText(OPEN_ESCALATION.question)).not.toBeInTheDocument()
+  // And it does not ask for the list at all: an HR administrator opening
+  // the chat page has no use for the queue here, and reading it would put
+  // other people's questions one render away from the screen.
+  expect(callsTo('escalations')).toHaveLength(0)
+})
+
 it('does not put the same reply in two places', async () => {
   /**
    * A question still in the transcript keeps its reply on its own turn,
