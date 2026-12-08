@@ -1,5 +1,19 @@
 /*
- * The application shell (ON-65).
+ * The application shell (ON-65), responsive from ON-67.
+ *
+ * Two breakpoints, 640px and 1024px, and no others - the same two the
+ * rail and the top bar use, written in media range syntax so the figures
+ * appear exactly as the ticket names them. `(width < 640px)` rather than
+ * `(max-width: 639px)`: the old form needs a third number that is neither
+ * breakpoint and leaves a one-pixel hole or an overlap depending on which
+ * way it is rounded.
+ *
+ * A breakpoint is the one length in this file a token cannot own: a custom
+ * property is not allowed in a media feature's value, so
+ * `@media (width < var(--bp-phone))` is invalid CSS that silently never
+ * matches. `styles/noHardcodedSizes.test.ts` exempts a media condition
+ * for that reason and nothing else; everything inside the braces is still
+ * scanned.
  */
 
 .shell {
@@ -58,4 +72,17 @@
 
 .shell__skip:focus-visible {
   transform: translateY(0);
+}
+
+/*
+ * Phone.
+ *
+ * The rail has left the flex row by this width (see NavRail.css), so the
+ * body is the whole shell. The padding comes in one step so a card is not
+ * mostly margin on a 360px screen.
+ */
+@media (width < 640px) {
+  .shell__content {
+    padding: var(--space-4);
+  }
 }

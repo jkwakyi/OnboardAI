@@ -1,11 +1,19 @@
 /*
- * The dashboard home (ON-66).
+ * The dashboard home (ON-66, reflowed in ON-67).
  *
- * Tokens only - every value here is a variable from ON-63, and
- * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
- * That is also why the tile row is a ratio rather than a breakpoint: a
- * `minmax()` in rem, or a media query in px, would be a measurement
- * written into a shipped stylesheet.
+ * **Mobile-first, and only two widths in the whole file.** The rules
+ * outside a media query are the phone's and the queries add back what a
+ * wider screen can afford. Written with `min-width` only on purpose: a
+ * `max-width: 639px` next to a `min-width: 640px` leaves 639.5px
+ * matching neither, and a browser on a fractional device pixel ratio
+ * really does report a width like that. 640px and 1024px are the two
+ * widths ON-67 fixes for both halves of the work.
+ *
+ * Tokens only for everything that is a measurement - every value here is
+ * a variable from ON-63. The two breakpoints are the exception, and are
+ * a condition rather than a design value: a custom property is not
+ * allowed in a media query's feature value, so `@media (min-width:
+ * var(--bp-tablet))` is invalid CSS that silently never matches.
  */
 
 .dashboard {
@@ -17,15 +25,38 @@
 /*
  * The row of tiles.
  *
- * `auto-fit` with a percentage floor gives at most four columns and
- * collapses the tracks nothing is in, so two tiles share the row and
- * three divide it - without this stylesheet knowing how many tiles
- * either role has.
+ * One column on a phone, which is what ON-67 asks of a card grid under
+ * 640px. This used to be `repeat(auto-fit, minmax(25%, 1fr))` - a
+ * percentage floor, chosen because `noHardcodedSizes` refuses a length
+ * and a breakpoint was therefore thought to be out of reach. It never
+ * reflowed: 25% of the container is 25% at every width, so a phone got
+ * four columns about 80px wide with a word per line in each.
+ *
+ * At 1024px the tracks come from the number of tiles rather than from a
+ * minimum width, which is what the percentage floor was reaching for:
+ * `grid-auto-flow: column` puts every tile in one row and
+ * `grid-auto-columns` divides the row equally, so HR's three tiles take
+ * a third each and an employee's two take a half, without this
+ * stylesheet knowing how many either role has.
  */
 .dashboard__tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(25%, 1fr));
+  grid-template-columns: 1fr;
   gap: var(--space-4);
+}
+
+@media (min-width: 640px) {
+  .dashboard__tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .dashboard__tiles {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
 }
 
 /* A grid item's default minimum is its content, which is what makes a
@@ -68,6 +99,9 @@
   gap: var(--space-2);
   align-items: center;
   height: var(--control-height-md);
+  /* The phone's 44px floor, and the token it waits on: see the note at
+     the foot of this file. */
+  min-height: var(--touch-target-min);
   padding-inline: var(--space-4);
   border: var(--border-width) solid var(--accent);
   border-radius: var(--radius-input);
@@ -89,4 +123,37 @@
   flex: none;
   width: var(--icon-size-md);
   height: var(--icon-size-md);
+}
+
+/*
+ * The phone's touch targets.
+ *
+ * `--control-height-md` is 40px and `--control-height-sm` is 32px, both
+ * under the 44px ON-67 asks for on a phone. `min-height` rather than
+ * `height` so it only ever grows a control, and `:where()` so this does
+ * not raise the specificity of Button's own rules.
+ *
+ * The link is drawn as a control and counts as one, so it carries the
+ * same floor beside its own `height`.
+ *
+ * Lifted again at 640px: 44px is the phone minimum, not a new height for
+ * the design everywhere.
+ *
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so the controls kept their 40px and 32px
+ * and nothing else in these rules was affected.
+ */
+.dashboard :where(.oa-button) {
+  min-height: var(--touch-target-min);
+}
+
+@media (min-width: 640px) {
+  .dashboard :where(.oa-button),
+  .dashboard__link {
+    min-height: auto;
+  }
 }

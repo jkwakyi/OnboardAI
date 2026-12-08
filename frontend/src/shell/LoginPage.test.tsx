@@ -140,6 +140,53 @@ describe('the form', () => {
     expect(screen.getByLabelText('Password')).toHaveAttribute('autocomplete', 'current-password')
   })
 
+  it('can be sent from the keyboard, without reaching for the button', async () => {
+    // ON-67. It is a real `<form>` with an `onSubmit`, so Enter in a
+    // field submits it - the browser's own behaviour and the one
+    // everybody expects of a sign-in. A `<div>` with a click handler on
+    // a button would look identical in every other test in this file
+    // and would do nothing here.
+    const fetchImpl = backendReplying({ token: makeToken({ role: 'employee' }) })
+    renderApp({ path: '/login' })
+
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText('Email address'), EMAIL)
+    await user.type(screen.getByLabelText('Password'), `${PASSWORD}{Enter}`)
+
+    await waitFor(() => {
+      expect(
+        fetchImpl.mock.calls.filter(([url]) => String(url).endsWith('/auth/login')),
+      ).toHaveLength(1)
+    })
+    // And it really signed in, rather than merely posting: the sign-in
+    // has somewhere to land and a token to store, and leaving that in
+    // flight is what the file header warns about.
+    expect(await screen.findByRole('heading', { name: 'Chat' })).toBeInTheDocument()
+  })
+
+  it('shows a refusal in its own colour, not as another line of body text', async () => {
+    // The page has set `login__problem` since ON-38 and the stylesheet
+    // had no rule for it, so a refused password was drawn exactly like
+    // the tagline above it. `role="alert"` meant it was announced, which
+    // is why nothing here noticed.
+    backendReplying({ detail: 'Email or password is incorrect.' }, { status: 401 })
+    renderApp({ path: '/login' })
+
+    await signIn()
+
+    const problem = await screen.findByRole('alert')
+    expect(problem).toHaveClass('login__problem')
+    // Asserted against the stylesheet, because jsdom will not resolve a
+    // class to a colour: `getComputedStyle` here reports the inline
+    // style and the user-agent default, and nothing from a stylesheet
+    // the test never loaded.
+    const { readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { SRC_DIR } = await import('../test/paths')
+    const css = readFileSync(join(SRC_DIR, 'shell', 'LoginPage.css'), 'utf8')
+    expect(css).toMatch(/\.login__problem\s*\{[^}]*color:\s*var\(--danger\)/)
+  })
+
   it('no longer offers a way in without a password', () => {
     // ON-65 shipped two development buttons behind import.meta.env.DEV.
     // There is a real Auth Service now, so the stub is gone rather than

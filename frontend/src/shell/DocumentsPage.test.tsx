@@ -38,6 +38,7 @@ import {
   DELETE_LABEL,
   EMPTY_DETAIL,
   EMPTY_TITLE,
+  LIST_LABEL,
   LOADING_LABEL,
   LOAD_FAILED_DETAIL,
   LOAD_FAILED_TITLE,
@@ -1108,6 +1109,60 @@ describe('when the delete succeeds', () => {
 
     const announced = await screen.findByText(new RegExp(`${LISTED.filename}.*was removed`))
     expect(announced).toHaveAttribute('aria-live', 'polite')
+  })
+
+  it('sends the keyboard to the list’s heading, not to the top of the page', async () => {
+    // The path the earlier focus work did not cover (ON-67). Dismissing
+    // the confirmation puts focus back on the Delete button; confirming
+    // it takes that button away with the row, so there is nothing to go
+    // back to. Before this, the browser's answer to that was `<body>` -
+    // measured, `document.activeElement.tagName` was `BODY` - which
+    // sends the next Tab back to the skip link with nothing saying why.
+    serves([LISTED, ALSO_LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: LISTED.filename })).not.toBeInTheDocument()
+    })
+
+    const heading = screen.getByRole('heading', { name: LIST_LABEL })
+    await waitFor(() => {
+      expect(heading).toHaveFocus()
+    })
+    // Not in the tab order, so nobody tabbing the page stops on it.
+    expect(heading).toHaveAttribute('tabindex', '-1')
+
+    // And the next Tab from there reaches the remaining document's
+    // Delete rather than starting the page again.
+    await user.tab()
+    expect(
+      within(screen.getByRole('region', { name: ALSO_LISTED.filename })).getByRole('button', {
+        name: DELETE_LABEL,
+      }),
+    ).toHaveFocus()
+  })
+
+  it('does the same when somebody else had already removed it', async () => {
+    // The 404 path ends the same way: the confirmation closes and the
+    // row goes with the reload, so the keyboard needs the same landing
+    // place. It had the same `BODY` before this.
+    serves([LISTED, ALSO_LISTED])
+    await openAndSettle()
+    const { user, card } = await askToDelete(LISTED.filename)
+
+    // Deleted by somebody else between the list being read and Delete
+    // being pressed, which is what the stub's 404 stands for.
+    fetchMock.mockImplementationOnce(async () =>
+      jsonResponse({ detail: 'There is no document 12.' }, 404),
+    )
+    await user.click(within(card).getByRole('button', { name: CONFIRM_LABEL }))
+
+    await screen.findByText(new RegExp(`${LISTED.filename}.*had already been removed`))
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: LIST_LABEL })).toHaveFocus()
+    })
   })
 })
 

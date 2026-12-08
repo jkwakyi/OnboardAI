@@ -648,50 +648,59 @@ export default function ChatPage() {
 
   return (
     <div className="chat">
-      {/* Above the transcript, because on the page this exists for — a
-          fresh one, the morning after a question was escalated — the
-          transcript is empty and this is the only thing on screen with
-          anything in it. */}
-      {isEmployee && (
-        <WithHrView
-          onRefresh={() => {
-            void refreshWithHr()
-          }}
-          onScreen={answeredIds(turns)}
-          withHr={withHr}
-        />
-      )}
-
-      <div className="chat__transcript">
-        {turns.length === 0 ? (
-          <EmptyState
-            description={EMPTY_DESCRIPTION}
-            icon={<MessageSquare />}
-            title={EMPTY_TITLE}
+      {/* Everything above the composer, in one element, because on a phone
+          that element is the scrollport. ON-67 asks that the composer stay
+          pinned and the message list scroll on its own, and the list is not
+          the only thing that scrolls past it: the questions already with HR
+          sit above the transcript and belong to the same scrolling region.
+          Scrolling `.chat__transcript` alone would leave that panel fixed
+          above it, taking a third of a phone screen. */}
+      <div className="chat__scroll">
+        {/* Above the transcript, because on the page this exists for — a
+            fresh one, the morning after a question was escalated — the
+            transcript is empty and this is the only thing on screen with
+            anything in it. */}
+        {isEmployee && (
+          <WithHrView
+            onRefresh={() => {
+              void refreshWithHr()
+            }}
+            onScreen={answeredIds(turns)}
+            withHr={withHr}
           />
-        ) : (
-          /* A feed rather than a log: entries are added at the end and
-             the person is reading as they arrive, which is what
-             `aria-live="polite"` on a feed is for. */
-          <ol aria-live="polite" className="chat__turns">
-            {turns.map((turn, index) => (
-              <li className="chat__turn" key={turn.id}>
-                <div ref={index === turns.length - 1 ? latest : null}>
-                  <TurnView
-                    escalated={escalated}
-                    onCheckForReply={checkForReply}
-                    onEscalate={escalate}
-                    onRate={rate}
-                    onRetry={() => retry(turn)}
-                    rated={rated}
-                    replies={replies}
-                    turn={turn}
-                  />
-                </div>
-              </li>
-            ))}
-          </ol>
         )}
+
+        <div className="chat__transcript">
+          {turns.length === 0 ? (
+            <EmptyState
+              description={EMPTY_DESCRIPTION}
+              icon={<MessageSquare />}
+              title={EMPTY_TITLE}
+            />
+          ) : (
+            /* A feed rather than a log: entries are added at the end and
+               the person is reading as they arrive, which is what
+               `aria-live="polite"` on a feed is for. */
+            <ol aria-live="polite" className="chat__turns">
+              {turns.map((turn, index) => (
+                <li className="chat__turn" key={turn.id}>
+                  <div ref={index === turns.length - 1 ? latest : null}>
+                    <TurnView
+                      escalated={escalated}
+                      onCheckForReply={checkForReply}
+                      onEscalate={escalate}
+                      onRate={rate}
+                      onRetry={() => retry(turn)}
+                      rated={rated}
+                      replies={replies}
+                      turn={turn}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
       </div>
 
       <Card className="chat__composer" label="Ask a question">

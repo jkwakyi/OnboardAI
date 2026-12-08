@@ -249,25 +249,6 @@ interface Confirming {
   error?: string
 }
 
-/**
- * The confirmation's own spacing, as token references.
- *
- * These belong in `DocumentsPage.css` with the rest of the page's rules
- * and should be moved there: `base.css` resets paragraph margins, so
- * without them the question, the warning and the two buttons sit flush
- * against each other. Every value is a custom property from ON-63
- * rather than a measurement, so moving them changes where they are
- * written and not what they say.
- */
-const CONFIRM_LAYOUT = {
-  display: 'flex',
-  flexDirection: 'column',
-  alignItems: 'flex-start',
-  gap: 'var(--space-3)',
-} as const
-
-const CONFIRM_ACTIONS = { display: 'flex', gap: 'var(--space-3)' } as const
-
 export default function DocumentsPage() {
   const { api } = useSession()
   const [upload, setUpload] = useState<Upload>({ phase: 'idle' })
@@ -275,6 +256,44 @@ export default function DocumentsPage() {
   const [confirming, setConfirming] = useState<Confirming | null>(null)
   /** The last thing that happened, for a screen reader. */
   const [announcement, setAnnouncement] = useState('')
+
+  /**
+   * Where the keyboard goes when the row it was on has been deleted.
+   *
+   * Dismissing the confirmation puts focus back on the Delete button it
+   * came from. Confirming it takes that button away with the row, so
+   * there is nothing to go back to - and what the browser does then is
+   * put focus on `<body>`, which means the next Tab starts again at the
+   * skip link with nothing saying why. Measured, not assumed: before
+   * this, `document.activeElement.tagName` after a successful delete was
+   * `BODY`.
+   *
+   * The list's own heading is where it goes instead. It is above the
+   * rows, it survives the list being re-read, and the next Tab from
+   * there reaches the first remaining Delete. The live region still
+   * carries the sentence saying which document went; this is about where
+   * the keyboard is, not about what is announced.
+   */
+  const listHeading = useRef<HTMLHeadingElement>(null)
+  /**
+   * Bumped by the two paths that remove the row focus came from.
+   *
+   * A counter through an effect rather than a `focus()` call on the line
+   * after `setConfirming(null)`. The shorter version was tried and it
+   * passes: 5 runs out of 5 in jsdom, because React has not flushed the
+   * unmount by the time that line runs, so the move happens first and
+   * the dialog is no longer holding focus when it goes. That is the
+   * whole of why the effect is here instead - it runs after React has
+   * committed the removal, so it does not depend on which of the two
+   * happens first. This file has already been bitten once by assuming an
+   * order around focus and a disabled button; see `ConfirmDelete`.
+   */
+  const [rowRemoved, setRowRemoved] = useState(0)
+
+  useEffect(() => {
+    if (rowRemoved === 0) return
+    listHeading.current?.focus()
+  }, [rowRemoved])
 
   const load = useCallback(
     async (signal?: AbortSignal): Promise<void> => {
@@ -375,11 +394,14 @@ export default function DocumentsPage() {
       try {
         await deleteDocument(api, row.id)
         setConfirming(null)
-        // Announced rather than focused. The confirmation and the row it
-        // was in both go at this point, so there is no longer anything
-        // here that focus came from; the live region below is what tells
-        // a screen reader the document is gone.
+        // Announced, and the keyboard moved. The confirmation and the
+        // row it was in both go at this point, so there is nothing left
+        // here that focus came from: the live region below says which
+        // document went, and `rowRemoved` sends the keyboard to the
+        // list's heading rather than letting the browser drop it on
+        // `<body>`.
         setAnnouncement(`“${row.filename}” was removed from the knowledge base.`)
+        setRowRemoved((previous) => previous + 1)
         // Re-read rather than filtered out here: the server is what
         // decides what is in the knowledge base, and a row removed
         // locally would hide a delete that only half happened.
@@ -392,6 +414,9 @@ export default function DocumentsPage() {
           setAnnouncement(
             `“${row.filename}” had already been removed. The list has been reloaded.`,
           )
+          // Same as a delete that worked: the row and its Delete button
+          // are about to go, so the keyboard needs somewhere to land.
+          setRowRemoved((previous) => previous + 1)
           await load()
           return
         }
@@ -457,7 +482,12 @@ export default function DocumentsPage() {
         {announcement}
       </p>
 
-      <h2 className="section-label">{LIST_LABEL}</h2>
+      {/* tabIndex -1 so a delete can send the keyboard here; not in the
+          tab order, so nobody tabbing through the page stops on a
+          heading. */}
+      <h2 className="section-label" ref={listHeading} tabIndex={-1}>
+        {LIST_LABEL}
+      </h2>
 
       {documents.phase === 'loading' && (
         /* The shape of a document card, in the card it is loading into. */
@@ -581,9 +611,14 @@ function DocumentRow({
  *   as long as that button is still on the page. It is not if the list
  *   was re-read while the confirmation was open - an upload finishing
  *   does that - and `dismiss` then leaves focus where it is rather than
- *   focusing a node that has been detached, which silently does nothing.
+ *   focusing a node that has been detached, which silently does nothing;
+ * - **a delete that goes through is the one case where there is no
+ *   button to go back to**, because the row goes with it. The keyboard
+ *   is sent to the list's heading instead, by `rowRemoved` in
+ *   `DocumentsPage` (ON-67). Before that it was left on `<body>`.
  *
- * The version of this before ON-16's review stated all four flatly, and
+ * The version of this before ON-16's review stated the first four
+ * flatly, and
  * on the path through a *refused* delete the second, third and fourth
  * were all false. Both buttons are disabled while the request is in
  * flight, a disabled button cannot hold focus, and nothing then put
@@ -647,7 +682,6 @@ function ConfirmDelete({
       aria-labelledby={questionId}
       className="documents__confirm"
       ref={panel}
-      style={CONFIRM_LAYOUT}
       // Not in the tab order - -1 - but focusable from script, which is
       // what the effect above needs and what keeps Escape working.
       tabIndex={-1}
@@ -675,7 +709,7 @@ function ConfirmDelete({
         </p>
       )}
 
-      <div className="documents__confirm-actions" style={CONFIRM_ACTIONS}>
+      <div className="documents__confirm-actions">
         <Button
           // `loading` is what stops a second press, and a second DELETE
           // would be answered 404 because the first one succeeded.

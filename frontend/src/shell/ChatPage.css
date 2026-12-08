@@ -1,16 +1,86 @@
 /*
- * The Chat Page (ON-48).
+ * The Chat Page (ON-48, reflowed in ON-67).
  *
- * Tokens only - every value here is a variable from ON-63. A page that
- * names its own colours or spacings is a page the theme cannot reach.
+ * **Mobile-first, and only two widths in the whole file.** The rules
+ * outside a media query are the phone's and the queries add back what a
+ * wider screen can afford. Written with `min-width` only on purpose: a
+ * `max-width: 639px` next to a `min-width: 640px` leaves 639.5px
+ * matching neither, and a browser on a fractional device pixel ratio
+ * really does report a width like that. 640px and 1024px are the two
+ * widths ON-67 fixes for both halves of the work.
+ *
+ * Tokens only for everything that is a measurement - every value here is
+ * a variable from ON-63. The breakpoint is the exception, and is a
+ * condition rather than a design value: a custom property is not allowed
+ * in a media query's feature value.
  */
 
+/*
+ * The phone's layout: a region that scrolls, above a composer that does
+ * not move.
+ *
+ * ON-67 asks that "on phone the chat composer stays pinned to the bottom
+ * and the message list scrolls on its own". `position: sticky` on the
+ * composer, which is what this page had, delivers the first half and not
+ * the second: the scroll container is then `.shell__content`, so the
+ * whole page scrolls and the composer is merely pulled up to the bottom
+ * edge of it, painting over the end of the transcript rather than
+ * sitting below a list that ends above it.
+ *
+ * `height: 100%` is available here because `.shell__content` is a flex
+ * item with a definite height, so this page can fill it and hand the
+ * overflow to `.chat__scroll`. Nothing outside this file changes, which
+ * is what the first attempt at this assumed was impossible.
+ */
 .chat {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  height: 100%;
 }
 
+/*
+ * The scrollport: everything above the composer.
+ *
+ * `min-height: 0` is the whole trick. A flex item's automatic minimum
+ * size is its content, so without this the region is as tall as the
+ * transcript, nothing overflows it, and `.shell__content` goes straight
+ * back to doing the scrolling - green rules describing a page that
+ * behaves exactly as it did before.
+ */
+.chat__scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/*
+ * Released at 640px, with the composer below.
+ *
+ * From a tablet up the content area is tall enough that a question and
+ * one answer fit without scrolling, and the page then scrolls as one -
+ * which is what the other four pages do, and what a nested scrollport
+ * inside a short page would get in the way of.
+ */
+@media (min-width: 640px) {
+  .chat {
+    height: auto;
+  }
+
+  .chat__scroll {
+    flex: initial;
+    overflow-y: visible;
+  }
+}
+
+/*
+ * The transcript, which is one column at every width: a question and its
+ * answer are a single column of prose, and the citation chips under an
+ * answer are the only thing here that lays out across a row.
+ */
 .chat__transcript {
   display: flex;
   flex-direction: column;
@@ -118,6 +188,23 @@
   margin-top: var(--space-3);
 }
 
+/*
+ * The composer, which does not move.
+ *
+ * No `position: sticky` any more, and that is the point: it is a flex
+ * item outside `.chat__scroll`, so on a phone it sits below a region
+ * that scrolls instead of floating over a page that does. `flex: none`
+ * because a flex item's default `flex-shrink: 1` would let a long
+ * question's textarea be squeezed as the transcript grows.
+ *
+ * It needs no `z-index` now either. That was there because a sticky
+ * element later in the DOM was painted over by the turns above it;
+ * nothing overlaps anything here.
+ */
+.chat__composer {
+  flex: none;
+}
+
 /* --- Send to HR (ON-20) --- */
 
 .chat__escalate {
@@ -144,4 +231,47 @@
 .chat__sent strong {
   color: var(--text);
   font-weight: var(--weight-medium);
+}
+
+/*
+ * The phone's touch targets.
+ *
+ * `--control-height-md` is 40px and `--control-height-sm` is 32px, both
+ * under the 44px ON-67 asks for on a phone - and the two rating buttons
+ * are `sm` and icon-only, which makes them the smallest targets on any
+ * page. `min-height` rather than `height` so it only ever grows a
+ * control, and `:where()` so this does not raise the specificity of
+ * Button's own rules.
+ *
+ * A citation chip is deliberately not in the list, although it is the
+ * smallest thing on the page - about 25px, from `--space-1` of padding
+ * around 12px text. The page renders it `disabled` until there is an
+ * endpoint that opens a section (TD-17), so it is not a tab stop and not
+ * a target: WCAG 2.5.8 excludes a control that cannot be operated, and
+ * growing it would change the design for nobody's benefit. It belongs
+ * here the day it becomes pressable.
+ *
+ * An icon-only Button is `aspect-ratio: 1` with no horizontal padding,
+ * so the intent is that it stays square as it grows. That is the rule,
+ * not a measurement: nothing has opened a browser at this width, and
+ * jsdom reports every element as zero by zero.
+ *
+ * Lifted again at 640px: 44px is the phone minimum, not a new height for
+ * the design everywhere.
+ *
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so Send kept its 40px and the two thumbs their 32px.
+ */
+.chat :where(.oa-button) {
+  min-height: var(--touch-target-min);
+}
+
+@media (min-width: 640px) {
+  .chat :where(.oa-button) {
+    min-height: auto;
+  }
 }

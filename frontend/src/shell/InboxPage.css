@@ -1,16 +1,33 @@
 /*
- * The HR Inbox Page (ON-21).
+ * The HR Inbox Page (ON-21, reflowed in ON-67).
  *
- * Tokens only - every value here is a variable from ON-63. A page that
- * names its own colours or spacings is a page the theme cannot reach, and
- * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
+ * **Mobile-first, and only two widths in the whole file.** The rules
+ * outside a media query are the phone's and the queries add back what a
+ * wider screen can afford. Written with `min-width` only on purpose: a
+ * `max-width: 639px` next to a `min-width: 640px` leaves 639.5px
+ * matching neither, and a browser on a fractional device pixel ratio
+ * really does report a width like that. 640px and 1024px are the two
+ * widths ON-67 fixes for both halves of the work.
  *
- * The `.escalation` rules style one escalation card. They live here rather
- * than in the component library because the card is this page's (and
- * ON-66's, which imports it), not a shared component - and this is the
- * stylesheet that ships with it.
+ * Tokens only for everything that is a measurement - every value here is
+ * a variable from ON-63. The breakpoint is the exception, and is a
+ * condition rather than a design value: a custom property is not allowed
+ * in a media query's feature value.
+ *
+ * The `.escalation` rules style one escalation card. They live here
+ * rather than in the component library because the card is this page's
+ * (and ON-66's, which imports it), not a shared component - and this is
+ * the stylesheet that ships with it.
  */
 
+/*
+ * The queue.
+ *
+ * One card per row at every width, which is already the single column
+ * ON-67 asks for under 640px: a question, who asked it, and a reply box
+ * do not divide into columns usefully at any width, and a queue read
+ * top-to-bottom is the order HR works it in.
+ */
 .inbox {
   display: flex;
   flex-direction: column;
@@ -76,10 +93,42 @@
 
 /*
  * The Resolve button sits at the end of the card rather than stretching
- * across it: a flex column makes every child full width, and a full-width
- * button reads as the card's own footer instead of as the action on the
- * reply above it.
+ * across it: a flex column makes every child full width, and a
+ * full-width button reads as the card's own footer instead of as the
+ * action on the reply above it.
  */
 .escalation__resolve {
   align-self: flex-end;
+}
+
+/*
+ * The phone's touch target.
+ *
+ * `--control-height-md` draws Resolve at 40px, which is under the 44px
+ * ON-67 asks for on a phone. `min-height` rather than `height` so it
+ * only ever grows the control, and `:where()` so this does not raise the
+ * specificity of Button's own rules.
+ *
+ * Scoped to `.escalation` rather than `.inbox`, because the card is also
+ * the dashboard home's: a rule hung off the page's own class would leave
+ * the same button short on the other page that shows it.
+ *
+ * Lifted again at 640px: 44px is the phone minimum, not a new height for
+ * the design everywhere.
+ *
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so Resolve kept its 40px.
+ */
+.escalation :where(.oa-button) {
+  min-height: var(--touch-target-min);
+}
+
+@media (min-width: 640px) {
+  .escalation :where(.oa-button) {
+    min-height: auto;
+  }
 }
