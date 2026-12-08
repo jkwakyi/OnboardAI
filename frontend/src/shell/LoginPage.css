@@ -13,9 +13,34 @@
  * `noHardcodedColours` and `noHardcodedSizes` scan this file for both.
  */
 
+/*
+ * The track, not just the item.
+ *
+ * `place-items: center` centres the panel inside its grid area; it says
+ * nothing about how wide that area is. The implicit column is an `auto`
+ * track, sized to the panel's max-content contribution - and the panel
+ * asks for `--login-width`, 26rem. On a 390px phone that is a 416px
+ * track inside a 342px content box, so the panel's own `max-width: 100%`
+ * resolves against the 416px area and holds nothing back: the card runs
+ * off the right edge.
+ *
+ * Measured in a browser on 7 December 2026 at 390px: the card's right
+ * edge at 440px, and the layout viewport stretched to 441 to cover it -
+ * which is why a `scrollWidth > innerWidth` check does not see this one
+ * either. It was found by looking at the page.
+ *
+ * `min()` sizes the track instead, where a percentage resolves against
+ * the grid container's content box and is therefore definite.
+ * `justify-content` comes with it and is not optional: once the track is
+ * narrower than the container it has somewhere to sit, and without this
+ * it sits at the left edge - measured at 1280px, the card at x=24
+ * instead of x=432.
+ */
 .login {
   display: grid;
+  grid-template-columns: min(var(--login-width), 100%);
   place-items: center;
+  justify-content: center;
   min-height: 100vh;
   min-height: 100dvh;
   padding: var(--space-5);
@@ -69,14 +94,13 @@
  * It is lifted again at 640px: 44px is the phone minimum, not a new
  * height for the design everywhere.
  *
- * **`--touch-target-min` is not declared yet, so this does nothing
- * today.** 44px is a design value and belongs in `tokens.css` with every
- * other length, and that file is the shell half of ON-67's; the token is
- * reported to it as `--touch-target-min: 2.75rem`. Until it lands, a
- * `var()` with no value and no fallback makes the declaration invalid at
- * computed-value time, which drops it and leaves `min-height` at its
- * initial `auto` - so the button keeps its 40px and nothing else in this
- * rule is affected. A literal `2.75rem` here instead would be a
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so the button kept its 40px and nothing else in
+ * this rule was affected. A literal `2.75rem` here instead would be a
  * measurement in a shipped stylesheet, which `noHardcodedSizes` refuses
  * for good reason.
  */

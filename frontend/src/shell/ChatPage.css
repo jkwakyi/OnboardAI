@@ -235,13 +235,12 @@
  * Lifted again at 640px: 44px is the phone minimum, not a new height for
  * the design everywhere.
  *
- * **`--touch-target-min` is not declared yet, so this does nothing
- * today.** 44px is a design value and belongs in `tokens.css` with every
- * other length, and that file is the shell half of ON-67's; the token is
- * reported to it as `--touch-target-min: 2.75rem`. Until it lands, a
- * `var()` with no value and no fallback makes the declaration invalid at
- * computed-value time, which drops it and leaves `min-height` at its
- * initial `auto` - so Send keeps its 40px and the two thumbs their 32px.
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so Send kept its 40px and the two thumbs their 32px.
  */
 .chat :where(.oa-button) {
   min-height: var(--touch-target-min);

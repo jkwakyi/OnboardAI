@@ -163,13 +163,12 @@
  * Lifted again at 640px: 44px is the phone minimum, not a new height for
  * the design everywhere.
  *
- * **`--touch-target-min` is not declared yet, so this does nothing
- * today.** 44px is a design value and belongs in `tokens.css` with every
- * other length, and that file is the shell half of ON-67's; the token is
- * reported to it as `--touch-target-min: 2.75rem`. Until it lands, a
- * `var()` with no value and no fallback makes the declaration invalid at
- * computed-value time, which drops it and leaves `min-height` at its
- * initial `auto` - so the buttons keep their 32px.
+ * **`--touch-target-min` is declared in `tokens.css` as 2.75rem**, by
+ * the shell half of ON-67, so this rule applies. 44px is a design value
+ * and belongs there with every other length rather than as a literal
+ * here. Before the token landed a `var()` with no value and no fallback
+ * made the declaration invalid at computed-value time, which dropped it
+ * and left `min-height` at its initial `auto` - so the buttons kept their 32px.
  */
 .documents :where(.oa-button) {
   min-height: var(--touch-target-min);
@@ -178,5 +177,30 @@
 @media (min-width: 640px) {
   .documents :where(.oa-button) {
     min-height: auto;
+  }
+}
+
+/*
+ * Upload, and the Delete on each row.
+ *
+ * Both sit directly in their card's body, which is a flex column, so
+ * `align-items`' initial `stretch` draws them at the full width of the
+ * card. That is right on a phone and wrong from 640px up, where Delete
+ * becomes a bar of danger colour the width of the page - 932px of it at
+ * 1280px, measured in a browser on 7 December 2026.
+ *
+ * The same intent as `.documents__confirm-actions` above, which already
+ * stretches on a phone and stops at 640px; these two were missed because
+ * they are children of the card rather than of a row of their own.
+ *
+ * `align-self` on the button, not `align-items` on the card: the card is
+ * shared by all five pages and this is a fact about this page's layout.
+ * Scoped under `.documents` and to direct children of a card body, so it
+ * cannot reach the confirmation's two buttons, which are in a row that
+ * sets its own alignment.
+ */
+@media (min-width: 640px) {
+  .documents .oa-card__body > :where(.oa-button) {
+    align-self: flex-start;
   }
 }

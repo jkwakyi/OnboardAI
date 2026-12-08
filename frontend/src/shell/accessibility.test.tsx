@@ -1109,18 +1109,17 @@ describe('reflow', () => {
   /**
    * Every page floors its controls at the phone's touch target.
    *
-   * **This asserts the rule, not the rendered size, and the difference
-   * matters here more than usual.** `--touch-target-min` is not declared
-   * yet: 44px is a design value and belongs in `tokens.css` like every
-   * other length, and that file is the shell half of ON-67's. Until the
-   * token lands, a `var()` with no value and no fallback makes each of
-   * these declarations invalid at computed-value time, so it is dropped
-   * and the controls keep their 40px and 32px.
+   * **This asserts the rule, not the rendered size.** jsdom applies no
+   * media queries and reports every element as zero by zero, so no test
+   * in this file can measure a control. A green run here means the five
+   * stylesheets ask for the floor through the token rather than through
+   * a literal - which is what `noHardcodedSizes` requires and what keeps
+   * one number in one place.
    *
-   * So a green run here means the five stylesheets ask for the floor
-   * through the token rather than through a literal - which is what
-   * `noHardcodedSizes` requires and what keeps one number in one place.
-   * It does not mean any control is 44px. Nothing has opened a browser.
+   * The size itself was measured in a browser on 7 December 2026, at
+   * 390px: Upload, Delete, Delete document and Keep it are each 44px
+   * tall on the Documents page, and the chat's Send is 44px. That is the
+   * measurement; this is the rule that produces it.
    */
   it('asks for the phone touch target through the token, on every page', async () => {
     const asked: string[] = []
@@ -1135,6 +1134,86 @@ describe('reflow', () => {
     }
 
     expect(asked).toEqual(PAGE_STYLESHEETS)
+  })
+
+  /**
+   * The Documents page's buttons stop stretching once there is room.
+   *
+   * Upload, and the Delete on each row, are direct children of their
+   * card's body, which is a flex column - so `align-items`' initial
+   * `stretch` draws them at the full width of the card. On a phone that
+   * is what this page wants. At 1280px it drew Delete as a 932px bar of
+   * danger colour across the page, measured in a browser on 7 December
+   * 2026.
+   *
+   * **No test in this project could have found it.** jsdom applies no
+   * media queries and reports every element as zero by zero, so a width
+   * is not a thing any of these files can read. What a test can hold is
+   * the rule that fixes it, which is what this one does.
+   */
+  it('stops the Documents buttons stretching once there is room', async () => {
+    const COMMENTS = /\/\*[\s\S]*?\*\//g
+    const css = (await readPageStylesheet('DocumentsPage.css')).replace(COMMENTS, '')
+
+    // Inside a min-width query, because the phone keeps the full-width
+    // button: a rule written outside one would take it away there too.
+    const WIDENED = /@media[^{]*min-width:\s*640px[^{]*\{([\s\S]*?)^\}/gm
+    const widened = [...css.matchAll(WIDENED)].map(([, body]) => body)
+    const rule = widened.find((body) => /align-self:\s*flex-start/.test(body))
+    expect(rule, 'no align-self: flex-start inside a 640px query').toBeDefined()
+
+    // Scoped to this page, and to a card body's direct children. The
+    // card is shared by all five pages, and the delete confirmation's
+    // two buttons sit in a row of their own that sets its own alignment
+    // - a rule that reached either of those would be a different change.
+    expect(rule).toMatch(/\.documents\s+\.oa-card__body\s*>/)
+
+    // And the phone's half of it: nothing outside a query undoes the
+    // stretch, or the 640px rule would be describing both widths.
+    const MEDIA_BLOCKS = /@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g
+    expect(
+      css.replace(MEDIA_BLOCKS, ''),
+      'the phone no longer gets the full-width button',
+    ).not.toMatch(/align-self:\s*flex-start/)
+  })
+
+  /**
+   * The login page sizes its own column, not just the card inside it.
+   *
+   * `.login` is a grid with `place-items: center`, which centres the
+   * panel inside its grid area and says nothing about how wide that area
+   * is. The implicit column is an `auto` track, sized to the panel's
+   * max-content contribution - and the panel asks for `--login-width`,
+   * 26rem. On a 390px phone that is a 416px area inside a 342px content
+   * box, so the panel's own `max-width: 100%` resolves against 416px and
+   * clamps nothing: the card runs off the right edge.
+   *
+   * **A `scrollWidth > innerWidth` check does not find this**, which is
+   * part of why it survived to here: the mobile layout viewport stretches
+   * to cover the overflow, so the two numbers agree at 441px while the
+   * screen is 390. It was found by opening the page, on 7 December 2026.
+   */
+  it('sizes the login column, not only the panel inside it', async () => {
+    const COMMENTS = /\/\*[\s\S]*?\*\//g
+    const css = (await readPageStylesheet('LoginPage.css')).replace(COMMENTS, '')
+    const match = /\.login\s*\{([^}]*)\}/.exec(css)
+    expect(match, '.login has no rule of its own').not.toBeNull()
+    const rule = match?.[1] ?? ''
+
+    // A percentage inside `grid-template-columns` resolves against the
+    // grid container's content box, which is definite - the one form
+    // here that the viewport actually clamps.
+    expect(rule, 'the column is left to the panel to size').toMatch(
+      /grid-template-columns:\s*min\(\s*var\(--login-width\)\s*,\s*100%\s*\)/,
+    )
+
+    // And it has to be centred once it is narrower than the container:
+    // `place-items` centres the panel in its area, not the area in the
+    // container. Without this the card sits at the left edge on a
+    // desktop - measured at 1280px, x=24 instead of x=432.
+    expect(rule, 'a narrower track with no justify-content sits at the left').toMatch(
+      /justify-content:\s*center/,
+    )
   })
 
   it('is a scan that would notice a third breakpoint', async () => {
